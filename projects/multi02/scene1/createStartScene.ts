@@ -6,6 +6,8 @@ import {
   ArcRotateCamera,
   Vector3,
   Color3,
+  CreateAudioEngineAsync,
+  CreateStreamingSoundAsync,
   HemisphericLight,
   DirectionalLight,
   PointLight,
@@ -19,6 +21,7 @@ import {
   TransformNode,
   AssetsManager
 } from "@babylonjs/core";
+import { AdvancedDynamicTexture, Button, Control } from "@babylonjs/gui";
 
 function createBox(scene: Scene) {
   let box = MeshBuilder.CreateBox("box", { size: 1 }, scene);
@@ -51,7 +54,58 @@ function addAssets(scene: Scene, sceneData: SceneData){
   });
   return assetsManager;
 }
+async function initializeAudio() {
+  const audioEngine = await CreateAudioEngineAsync();
+  await audioEngine.unlockAsync();
+  return CreateStreamingSoundAsync("fish", "assets/scene1/men/magiaz-coral-379819.mp3", { loop: true }, audioEngine);
+}
 
+function createAudioButton(scene: Scene) {
+  const gui = AdvancedDynamicTexture.CreateFullscreenUI("audioUI", true, scene);
+  const button = Button.CreateSimpleButton("audioButton", "🔇");
+  let audioSound: Awaited<ReturnType<typeof initializeAudio>> | null = null;
+  let hasAudioStarted = false;
+  let isAudioPlaying = false;
+  button.width = "50px";
+  button.height = "50px";
+  button.cornerRadius = 25;
+  button.color = "white";
+  button.background = "#222";
+  button.thickness = 0;
+  button.fontSize = 24;
+  button.horizontalAlignment = Control.HORIZONTAL_ALIGNMENT_RIGHT;
+  button.verticalAlignment = Control.VERTICAL_ALIGNMENT_TOP;
+  button.leftInPixels = -20;
+  button.topInPixels = 20;
+  button.onPointerUpObservable.add(async () => {
+    button.isEnabled = false;
+    try {
+      if (!audioSound) {
+        audioSound = await initializeAudio();
+      }
+
+      if (isAudioPlaying) {
+        audioSound.pause();
+        isAudioPlaying = false;
+        button.textBlock!.text = "🔇";
+      } else {
+        if (hasAudioStarted) {
+          audioSound.resume();
+        } else {
+          audioSound.play();
+          hasAudioStarted = true;
+        }
+        isAudioPlaying = true;
+        button.textBlock!.text = "🔊";
+      }
+    } catch (error) {
+      console.error("Failed to toggle audio", error);
+    } finally {
+      button.isEnabled = true;
+    }
+  });
+  gui.addControl(button);
+}
 
 function createHemisphericLight(scene: Scene) {
   const light: HemisphericLight = new HemisphericLight(
@@ -60,9 +114,9 @@ function createHemisphericLight(scene: Scene) {
     scene,
   );
   light.intensity = 0.3;
-  light.diffuse = new Color3(1, 0, 0);
-  light.specular = new Color3(0, 1, 0);
-  light.groundColor = new Color3(0, 1, 0);
+  light.diffuse = new Color3(0.82, 0.88, 1.0);
+  light.specular = new Color3(0, 0, 1.0);
+  light.groundColor = new Color3(0, 0, 1.0);
   return light;
 }
 
@@ -70,16 +124,16 @@ function createDirectionalLight(scene: Scene) {
   const light = new DirectionalLight("light", new Vector3(0.5, -0.5, 0.2), scene);
   light.position = new Vector3(20, 40, 10);
   light.intensity = 0.7;
-  light.diffuse = new Color3(0.6, 0, 0);
-  light.specular = new Color3(0, 0.7, 0.3);
+  light.diffuse = new Color3(0, 0, 1.0);
+  light.specular = new Color3(0.82, 0.88, 1.0);
   return light;
 }
 
 function createPointLight(scene: Scene ){
     const light = new PointLight("light", new Vector3(-2.5, 0.2, 0.5),scene);
     light.intensity = 0.5;
-    light.diffuse = new Color3(0.5, 1, 1);
-    light.specular = new Color3(0.8, 1, 1);
+    light.diffuse = new Color3(0, 0, 1.0);
+    light.specular = new Color3(0.82, 0.88, 1.0);
     return light;
 }
 
@@ -87,8 +141,8 @@ function createSpotLight(scene: Scene ){
     const light = new SpotLight("light", new Vector3(2, 1, -3), 
         new Vector3(0, -2, 3), Math.PI / 3, 20, scene);
     light.intensity = 1.0;
-    light.diffuse = new Color3(1, 0, 0);
-    light.specular = new Color3(0, 1, 0);
+    light.diffuse = new Color3(0.82, 0.88, 1.0);
+    light.specular = new Color3(0, 0.0, 1.0);
     return light;
 }
 
@@ -152,6 +206,7 @@ function createArcRotateCamera(scene: Scene) {
   );
   camera.attachControl(true);
   return camera;
+
 }
 
 export function createStartScene(engine: Engine) {
@@ -166,7 +221,8 @@ export function createStartScene(engine: Engine) {
   sceneData.ground = createGround(sceneData.scene);
   sceneData.camera = createArcRotateCamera(sceneData.scene);
   sceneData.shadowGenerator = createShadows(sceneData.lightDirectional,sceneData.sphere,sceneData.box)
-
+  createAudioButton(sceneData.scene);
+  
     const assetsManager = addAssets(sceneData.scene, sceneData);
   assetsManager.load();
 
