@@ -30,23 +30,21 @@
 
     <div>
 
-      <h1>Heirarchy</h1>
+      <h1>Scene 1</h1>
+      <h2>The createRunScene and createStartScene</h2>
 
       <h5 class= "Articletext">
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit,
-      sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
-      Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris
-      nisi ut aliquip ex ea commodo consequat.
+      In the createStartScene TypeScript, the assets are established with their relavent children like material, postion and, colour.
+      Take the createSphere function for example, the meshbuilder establishes the shape, with diameter and segments (segments is better explained as something equivalent to polygons).
+      The Constant establishes the material which helps making the sphere appear overall. It is metallic for it's shine, the roughness for a texture and albedo color for of course color.
+      The values for each make it scene more, the higher the more noticable, if I want it rougher I would heighten the value.
       </h5>
 
       <p class="Articletext">
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit,
-      sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
-      Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris
-      nisi ut aliquip ex ea commodo consequat. Excepteur sint occaecat
-      cupidatat non proident, sunt in culpa qui officia deserunt mollit anim
-      id est laborum consectetur adipiscing elit, sed do eiusmod tempor
-      incididunt ut labore et dolore magna aliqua.
+      In the createRunScene TypeScript, the assets are finalised and used in the scene, and everything that happens after gives the assets a function while the scene is running.
+      The runScene line is the command that tells the commands after to start once the scene has started.
+      The "runScene.sphere!.position.y" function has the sphere moving up and down while the scene is running.
+      If I wanted to adjusted how I wanted the sphere I adjust the Math.Sin command after.
       </p>
 
     </div>
@@ -71,62 +69,33 @@
 
     <div>
 
-      <h1>Scene 1</h1>
+      <h1>Scene 2</h1>
+      <h2>Collisions, gui and Character Controller</h2>
 
       <h5 class="Articletext">
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit,
-      sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
-      Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris
-      nisi ut aliquip ex ea commodo consequat.
+      The Collider TypeScript establishes the collider pyshics, making it interactable and prevented the player character from phasing through the boxes.
+      The function setupCollisions establishes what the colliders are, such as the ground and the boxes, by asking if the assets have colliders, in which they do, and then there is the event of that is hitting (still colliding) the items.
+
       </h5>
 
       <p class="Articletext">
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit,
-      sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
-      Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris
-      nisi ut aliquip ex ea commodo consequat. Excepteur sint occaecat
-      cupidatat non proident, sunt in culpa qui officia deserunt mollit anim
-      id est laborum consectetur adipiscing elit, sed do eiusmod tempor
-      incididunt ut labore et dolore magna aliqua.
+      The gui TypeScript gives the gui a design; colours, texts and interactability.
+      Each function is self explanatory, createSceneButton, makes the buttons, gives them a position, size, textcolour and backround colour.
+      It also makes it interactable with a click event function inside that changes on hover and when clicked.
+
+      The gui function puts it all the functions together and with its own design with the grid command, making it into a table.
+      We then also have the constants which further makes the grid designs with AddColumn and AddRow Deifinitions with sizing in the brackets afterwards.
+      They are then made into rectangles with different background colours, thickness and conrols.
       </p>
-
-    </div>
-
-  </div>
-
-</section>
-
-<!-- First Section -->
-<section class="w3-container w3-padding-64">
-
-  <div class="w3-content w3-grid"
-  style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:32px;align-items:center">
-
-    <div>
-
-      <h1>Scene 2</h1>
-
-      <h5 class= "Articletext">
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit,
-      sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
-      Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris
-      nisi ut aliquip ex ea commodo consequat.
-      </h5>
 
       <p class="Articletext">
-      Lorem ipsum dolor sit amet, consectetur adipiscing elit,
-      sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
-      Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris
-      nisi ut aliquip ex ea commodo consequat. Excepteur sint occaecat
-      cupidatat non proident, sunt in culpa qui officia deserunt mollit anim
-      id est laborum consectetur adipiscing elit, sed do eiusmod tempor
-      incididunt ut labore et dolore magna aliqua.
+      There is the then the createCharacterController tyoescript which establishes the controls, movement speed, gravity and movement inputs for the farmer character.
+      There is the constants establshing such after the scene starts, with the character state making sure the character only jumps when it is only ground as to prevent constant double jumping.
+      The characterstate is then established further down within it's own vector in the the getDesiredVelocity Constant.
+
+      There is the the onKeyboardObservable addition, which places the Keyboard events as switch and cases to establish what keys make the character move.
       </p>
 
-    </div>
-
-    <div class="w3-center">
-      <i class="fa fa-anchor w3-padding-64 w3-text-red"></i>
     </div>
 
   </div>

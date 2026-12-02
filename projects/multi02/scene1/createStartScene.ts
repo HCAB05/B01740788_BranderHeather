@@ -16,7 +16,8 @@ import {
   RectAreaLight,
   StandardMaterial,
   ShadowGenerator,
-  TransformNode
+  TransformNode,
+  AssetsManager
 } from "@babylonjs/core";
 
 function createBox(scene: Scene) {
@@ -25,6 +26,32 @@ function createBox(scene: Scene) {
   box.position.y = 0.501
   return box;
 }
+function addAssets(scene: Scene, sceneData: SceneData){
+  const assetsManager = new AssetsManager(scene);
+  const fish = assetsManager.addMeshTask(
+    "fish1 task",
+    "",
+    "./assets/scene1/men/",
+    "fish.glb",
+  )
+  fish.onSuccess = function (task){
+    const root = task.loadedMeshes[0];
+    const fishClone = root!.clone("fish_clone", null);
+    //fish
+    root!.position = new Vector3(0, 0, 0);
+    root!.scaling = new Vector3(0, 0, 0);
+  }
+
+    assetsManager.onTaskErrorObservable.add(function (task) {
+    console.log(
+      "task failed",
+      task.errorObject.message,
+      task.errorObject.exception,
+    );
+  });
+  return assetsManager;
+}
+
 
 function createHemisphericLight(scene: Scene) {
   const light: HemisphericLight = new HemisphericLight(
@@ -139,6 +166,9 @@ export function createStartScene(engine: Engine) {
   sceneData.ground = createGround(sceneData.scene);
   sceneData.camera = createArcRotateCamera(sceneData.scene);
   sceneData.shadowGenerator = createShadows(sceneData.lightDirectional,sceneData.sphere,sceneData.box)
+
+    const assetsManager = addAssets(sceneData.scene, sceneData);
+  assetsManager.load();
 
   return sceneData;
 }
