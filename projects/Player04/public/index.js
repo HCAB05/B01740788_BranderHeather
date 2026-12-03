@@ -6259,6 +6259,9 @@ var CopySource = function(creationFunction, source, instanciate, options = {}) {
   const classStore = GetMergedStore(destination);
   const textureMap = {};
   for (const property in classStore) {
+    if (options.excludedProperties?.includes(property)) {
+      continue;
+    }
     const propertyDescriptor = classStore[property];
     const sourceProperty = source[property];
     const propertyType = propertyDescriptor.type;
@@ -12922,7 +12925,7 @@ var init_tools_pure = __esm(() => {
   Tools.CustomRequestHeaders = WebRequest.CustomRequestHeaders;
   Tools.GetDOMTextContent = GetDOMTextContent;
   Tools._DefaultCdnUrl = "https://cdn.babylonjs.com";
-  Tools._CdnVersion = "9.38.0";
+  Tools._CdnVersion = "9.38.1";
   Tools._DefaultAssetsUrl = "https://assets.babylonjs.com/core";
   Tools.LoadScript = typeof _native === "undefined" ? _a2._LoadScriptWeb : _a2._LoadScriptNative;
   Tools.GetAbsoluteUrl = typeof document === "object" ? (url) => {
@@ -17807,6 +17810,12 @@ class AbstractEngine {
     return false;
   }
   set snapshotRendering(activate) {}
+  _beginRenderingGroups() {}
+  _clearBetweenRenderingGroups(depth, stencil) {
+    this.clear(null, false, depth, stencil);
+  }
+  _endRenderingGroups() {}
+  _issueRenderingGroupClearsAgain() {}
   get snapshotRenderingMode() {
     return 0;
   }
@@ -18049,6 +18058,9 @@ class AbstractEngine {
     }
     return description;
   }
+  _isUploadableDecodedPixels(_buffer) {
+    return false;
+  }
   _createTextureBase(url, noMipmap, invertY, scene, samplingMode = 3, onLoad = null, onError = null, prepareTexture, prepareTextureProcess, buffer = null, fallback = null, format = null, forcedExtension = null, mimeType, loaderOptions, useSRGBBuffer) {
     url = url || "";
     const fromData = url.substring(0, 5) === "data:";
@@ -18090,7 +18102,12 @@ class AbstractEngine {
     if (!fallback) {
       this._internalTexturesCache.push(texture);
     }
+    let imageLoadReported = false;
+    let fallbackBuffer = this._isUploadableDecodedPixels(buffer) ? null : buffer;
     const onInternalError = (message, exception) => {
+      if (imageLoadReported) {
+        throw exception;
+      }
       if (scene) {
         scene.removePendingData(texture);
       }
@@ -18099,7 +18116,7 @@ class AbstractEngine {
           texture.onLoadedObservable.remove(onLoadObserver);
         }
         if (EngineStore.UseFallbackTexture && url !== EngineStore.FallbackTexture) {
-          this._createTextureBase(EngineStore.FallbackTexture, noMipmap, texture.invertY, scene, samplingMode, null, onError, prepareTexture, prepareTextureProcess, buffer, texture);
+          this._createTextureBase(EngineStore.FallbackTexture, noMipmap, texture.invertY, scene, samplingMode, null, onError, prepareTexture, prepareTextureProcess, fallbackBuffer, texture);
         }
         message = (message || "Unknown error") + (EngineStore.UseFallbackTexture ? " - Fallback texture was used" : "");
         texture._setError(message, exception);
@@ -18159,9 +18176,35 @@ class AbstractEngine {
         if (fromBlob && !this._doNotHandleContextLost) {
           texture._buffer = img;
         }
-        prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+        let loadNotified = false;
+        const notificationObserver = texture.onLoadedObservable.add((loaded) => {
+          loadNotified = true;
+          return loaded;
+        }, undefined, true);
+        try {
+          prepareTexture(texture, extension, scene, img, texture.invertY, noMipmap, false, prepareTextureProcess, samplingMode);
+        } catch (e) {
+          if (loadNotified) {
+            texture.onLoadedObservable.clear();
+            imageLoadReported = true;
+            throw e;
+          }
+          if (!this._isUploadableDecodedPixels(img)) {
+            throw e;
+          }
+          fallbackBuffer = null;
+          try {
+            onInternalError("Unable to upload the decoded pixels", e);
+          } finally {
+            imageLoadReported = true;
+          }
+        } finally {
+          texture.onLoadedObservable.remove(notificationObserver);
+        }
       };
-      if (!fromData || isBase64) {
+      if (this._isUploadableDecodedPixels(buffer)) {
+        onload(buffer);
+      } else if (!fromData || isBase64) {
         if (buffer && (typeof buffer.decoding === "string" || buffer.close)) {
           onload(buffer);
         } else {
@@ -18214,10 +18257,10 @@ class AbstractEngine {
     this._name = value;
   }
   static get NpmPackage() {
-    return "babylonjs@9.38.0";
+    return "babylonjs@9.38.1";
   }
   static get Version() {
-    return "9.38.0";
+    return "9.38.1";
   }
   getRenderingCanvas() {
     return this._renderingCanvas;
@@ -18906,6 +18949,30 @@ var init_thinEngine_pure = __esm(() => {
     static set ShadersRepository(value) {
       Effect.ShadersRepository = value;
     }
+    get disableUniformBuffers() {
+      return this._disableUniformBuffers;
+    }
+    set disableUniformBuffers(value) {
+      this._disableUniformBuffers = value;
+      this._syncMultiviewCaps();
+    }
+    _syncMultiviewCaps() {
+      const caps = this._caps;
+      if (!caps) {
+        return;
+      }
+      if (this.supportsUniformBuffers) {
+        if (this._multiviewCapsWithoutUniformBuffers) {
+          caps.multiview = this._multiviewCapsWithoutUniformBuffers.multiview;
+          caps.oculusMultiview = this._multiviewCapsWithoutUniformBuffers.oculusMultiview;
+          this._multiviewCapsWithoutUniformBuffers = null;
+        }
+      } else if (caps.multiview || caps.oculusMultiview) {
+        this._multiviewCapsWithoutUniformBuffers = { multiview: caps.multiview, oculusMultiview: caps.oculusMultiview };
+        caps.multiview = null;
+        caps.oculusMultiview = null;
+      }
+    }
     get supportsUniformBuffers() {
       return this.webGLVersion > 1 && !this.disableUniformBuffers;
     }
@@ -18925,7 +18992,8 @@ var init_thinEngine_pure = __esm(() => {
       this.isNDCHalfZRange = false;
       this.forcePOTTextures = false;
       this.validateShaderPrograms = false;
-      this.disableUniformBuffers = false;
+      this._disableUniformBuffers = false;
+      this._multiviewCapsWithoutUniformBuffers = null;
       this._webGLVersion = 1;
       this._integerMRTAttachmentsMask = 0;
       this._vertexAttribArraysEnabled = [];
@@ -19182,6 +19250,7 @@ var init_thinEngine_pure = __esm(() => {
       };
       this._caps.supportFloatTexturesResolve = this._caps.colorBufferFloat;
       this._caps.rg11b10ufColorRenderable = this._caps.colorBufferFloat;
+      this._syncMultiviewCaps();
       this._glVersion = this._gl.getParameter(this._gl.VERSION);
       const rendererInfo = this._gl.getExtension("WEBGL_debug_renderer_info");
       if (rendererInfo != null) {
@@ -22434,12 +22503,19 @@ class PostProcessManager {
     return true;
   }
   directRender(postProcesses, targetTexture = null, forceFullscreenViewport = false, faceIndex = 0, lodLevel = 0, doNotBindFrambuffer = false, numPostsProcesses = postProcesses.length) {
+    this._directRender(postProcesses, targetTexture, null, false, faceIndex, undefined, forceFullscreenViewport, lodLevel, doNotBindFrambuffer, numPostsProcesses);
+  }
+  _directRender(postProcesses, targetTexture, output, presentToCamera, faceIndex = 0, layer, forceFullscreenViewport = false, lodLevel = 0, doNotBindFrambuffer = false, numPostsProcesses = postProcesses.length) {
     const engine = this._scene.getEngine();
     for (let index = 0;index < numPostsProcesses; index++) {
       if (index < postProcesses.length - 1) {
         postProcesses[index + 1].activate(this._scene.activeCamera || this._scene, targetTexture?.texture);
       } else {
-        if (targetTexture) {
+        if (presentToCamera) {
+          this._scene._bindFrameBuffer(this._scene.activeCamera, postProcesses[index].isReady());
+        } else if (output) {
+          output._bindFrameBuffer(faceIndex, layer, forceFullscreenViewport);
+        } else if (targetTexture) {
           engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, lodLevel);
         } else if (!doNotBindFrambuffer) {
           engine.restoreDefaultFramebuffer();
@@ -22459,7 +22535,7 @@ class PostProcessManager {
     engine.setDepthBuffer(true);
     engine.setDepthWrite(true);
   }
-  _finalizeFrame(doNotPresent, targetTexture, faceIndex, postProcesses, forceFullscreenViewport = false) {
+  _finalizeFrame(doNotPresent, targetTexture, faceIndex, postProcesses, forceFullscreenViewport = false, layer, presentToCamera = false) {
     const camera = this._scene.activeCamera;
     if (!camera) {
       return;
@@ -22476,7 +22552,16 @@ class PostProcessManager {
         pp._outputTexture = postProcesses[index + 1].activate(camera, targetTexture?.texture);
       } else {
         if (targetTexture) {
-          engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport);
+          const output = camera.outputRenderTarget;
+          if (output?.renderTarget === targetTexture && faceIndex === undefined && layer === undefined) {
+            if (presentToCamera && !doNotPresent && output.getViewCount() === 1) {
+              this._scene._bindFrameBuffer(camera, pp.isReady());
+            } else {
+              output._bindFrameBuffer(undefined, undefined, forceFullscreenViewport);
+            }
+          } else {
+            engine.bindFramebuffer(targetTexture, faceIndex, undefined, undefined, forceFullscreenViewport, 0, layer);
+          }
           pp._outputTexture = targetTexture;
         } else {
           engine.restoreDefaultFramebuffer();
@@ -23027,7 +23112,7 @@ class RenderingManager {
     if (this._depthStencilBufferAlreadyCleaned) {
       return;
     }
-    this._scene.getEngine().clear(null, false, depth, stencil);
+    this._scene.getEngine()._clearBetweenRenderingGroups(depth, stencil);
     this._depthStencilBufferAlreadyCleaned = true;
   }
   _notifyRenderingGroupObservers(observable, info, renderingGroupMask) {
@@ -23048,6 +23133,11 @@ class RenderingManager {
         this.dispatchSprites(manager);
       }
     }
+    const engine = this._scene.getEngine();
+    if (engine.snapshotRendering && engine.snapshotRenderingMode === 1) {
+      engine._issueRenderingGroupClearsAgain();
+    }
+    engine._beginRenderingGroups();
     for (let index = RenderingManager.MIN_RENDERINGGROUPS;index < RenderingManager.MAX_RENDERINGGROUPS; index++) {
       this._depthStencilBufferAlreadyCleaned = index === RenderingManager.MIN_RENDERINGGROUPS;
       const renderingGroup = this._renderingGroups[index];
@@ -23072,6 +23162,7 @@ class RenderingManager {
       }
       this._notifyRenderingGroupObservers(this._scene.onAfterRenderingGroupObservable, info, renderingGroupMask);
     }
+    engine._endRenderingGroups();
   }
   reset() {
     if (this.maintainStateBetweenFrames) {
@@ -26282,6 +26373,9 @@ class Scene {
     this._defaultFrameBufferCleared = false;
     this._viewUpdateFlag = -1;
     this._projectionUpdateFlag = -1;
+    this._viewUpdateFlagR = -1;
+    this._projectionUpdateFlagR = -1;
+    this._transformIsStereo = false;
     this._toBeDisposed = new Array(256);
     this._activeRequests = new Array;
     this._delayedFileRequests = null;
@@ -26776,9 +26870,11 @@ class Scene {
   }
   setTransformMatrix(viewL, projectionL, viewR, projectionR) {
     this._multiviewSceneUboIsActive = !!(viewR && projectionR && this._multiviewSceneUbo);
-    if (this._viewUpdateFlag === viewL.updateFlag && this._projectionUpdateFlag === projectionL.updateFlag) {
+    const stereo = this._multiviewSceneUboIsActive;
+    if (this._transformIsStereo === stereo && this._viewUpdateFlag === viewL.updateFlag && this._projectionUpdateFlag === projectionL.updateFlag && (!stereo || this._viewUpdateFlagR === viewR.updateFlag && this._projectionUpdateFlagR === projectionR.updateFlag)) {
       return;
     }
+    this._transformIsStereo = stereo;
     this._viewUpdateFlag = viewL.updateFlag;
     this._projectionUpdateFlag = projectionL.updateFlag;
     this._viewMatrix = viewL;
@@ -26795,6 +26891,8 @@ class Scene {
       Frustum.GetPlanesToRef(this._transformMatrix, this._frustumPlanes, halfZRange);
     }
     if (this._multiviewSceneUboIsActive && this._multiviewSceneUbo.useUbo) {
+      this._viewUpdateFlagR = viewR.updateFlag;
+      this._projectionUpdateFlagR = projectionR.updateFlag;
       this._updateMultiviewUbo(viewR, projectionR);
     } else if (this._sceneUbo.useUbo) {
       this._sceneUbo.updateMatrix("viewProjection", this._transformMatrix);
@@ -26805,6 +26903,9 @@ class Scene {
   }
   getSceneUniformBuffer() {
     return this._multiviewSceneUboIsActive && this._multiviewSceneUbo ? this._multiviewSceneUbo : this._sceneUbo;
+  }
+  get _singleViewSceneUbo() {
+    return this._sceneUbo;
   }
   createSceneUniformBuffer(name, trackUBOsInFrameOrOptions) {
     const trackUBOsInFrame = typeof trackUBOsInFrameOrOptions === "boolean" ? trackUBOsInFrameOrOptions : trackUBOsInFrameOrOptions?.trackUBOsInFrame;
@@ -28060,7 +28161,7 @@ class Scene {
     if (camera && camera._multiviewTexture) {} else if (camera && camera.outputRenderTarget && !camera._renderingMultiview) {
       const rtt = camera.outputRenderTarget;
       if (rtt.onClearObservable.hasObservers()) {
-        rtt.onClearObservable.notifyObservers(this._engine);
+        rtt.onClearObservable.notifyObservers(this._engine, -1, this);
       } else if (!rtt.skipInitialClear && !camera.isRightCamera) {
         if (this.autoClear) {
           this._engine.clear(rtt.clearColor || this._clearColor, !rtt._cleared, true, true);
@@ -28190,7 +28291,7 @@ class Scene {
     }
     if (this.postProcessManager && !camera._multiviewTexture) {
       const texture = camera.outputRenderTarget ? camera.outputRenderTarget.renderTarget : undefined;
-      this.postProcessManager._finalizeFrame(camera.isIntermediate, texture);
+      this.postProcessManager._finalizeFrame(camera.isIntermediate, texture, undefined, undefined, false, undefined, this.prePass);
     }
     for (const step of this._afterCameraPostProcessStage) {
       step.action(this.activeCamera);
@@ -28289,9 +28390,9 @@ class Scene {
       }
     }
   }
-  _clear() {
+  _clear(clearColor = this._clearColor) {
     if (this.autoClearDepthAndStencil || this.autoClear) {
-      this._engine.clear(this._clearColor, this.autoClear || this.forceWireframe || this.forcePointsCloud, this.autoClearDepthAndStencil, this.autoClearDepthAndStencil);
+      this._engine.clear(clearColor, this.autoClear || this.forceWireframe || this.forcePointsCloud, this.autoClearDepthAndStencil, this.autoClearDepthAndStencil);
     }
   }
   _checkCameraRenderTarget(camera) {
@@ -28532,7 +28633,9 @@ class Scene {
       for (const step of this._beforeClearStage) {
         step.action();
       }
-      this._clearFrameBuffer(this.activeCamera);
+      if (!this.prePass) {
+        this._clearFrameBuffer(this.activeCamera);
+      }
       for (const step of this._gatherRenderTargetsStage) {
         step.action(this._renderTargets);
       }
@@ -29920,11 +30023,15 @@ class Curve3 {
     const xAxis = radiusVec.normalize();
     const yAxis = Vector3.Cross(zAxis, xAxis).normalize();
     if (fullCircle) {
-      const dStep = 2 * Math.PI / steps;
-      for (let theta = 0;theta <= 2 * Math.PI; theta += dStep) {
-        arc.push(center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta)))));
+      arc.push(first.clone());
+      if (steps > 0) {
+        const dStep = 2 * Math.PI / steps;
+        for (let i = 1;i < steps; i++) {
+          const theta = i * dStep;
+          arc.push(center.add(xAxis.scale(radius * Math.cos(theta)).add(yAxis.scale(radius * Math.sin(theta)))));
+        }
+        arc.push(first.clone());
       }
-      arc.push(first);
     } else {
       const dStep = 1 / steps;
       let theta = 0;
@@ -33668,6 +33775,32 @@ function PrepareDefinesForMultiview(scene, defines) {
     }
   }
 }
+function GetMultiviewEyeLayers(texture, multiview) {
+  if (!multiview || !texture || !texture.isRenderTarget || texture.isCube) {
+    return null;
+  }
+  return texture._eyeLayersTexture ?? null;
+}
+function EffectHasDefine(effect, define) {
+  if (!effect) {
+    return false;
+  }
+  let cache = EffectDefineCaches.get(define);
+  if (!cache) {
+    cache = new WeakMap;
+    EffectDefineCaches.set(define, cache);
+  }
+  let hasDefine = cache.get(effect);
+  if (hasDefine === undefined) {
+    hasDefine = effect.defines.indexOf(`#define ${define}
+`) !== -1;
+    cache.set(effect, hasDefine);
+  }
+  return hasDefine;
+}
+function EyeLayersNeedHighPrecision(eyeLayers) {
+  return eyeLayers?.getInternalTexture()?.type === 1;
+}
 function PrepareDefinesForOIT(scene, defines, needAlphaBlending) {
   const previousDefine = defines.ORDER_INDEPENDENT_TRANSPARENCY;
   const previousDefine16Bits = defines.ORDER_INDEPENDENT_TRANSPARENCY_16BITS;
@@ -33907,7 +34040,7 @@ function PrepareUniformLayoutForIBL(ubo, supportTextureInfo = false, supportLoca
     ubo.addUniform("vSphericalZX", 3);
   }
 }
-var TempFogColor, TmpMorphInfluencers, _NonLightVertexUniformBufferCount = 4, _LightBudgetWarnedEngines, _BoneUniformBaseReserve = 40, _BoneUniformMultiviewReserve = 64, _BoneUniformBudgetCheckedSignature, _BoneUniformBudgetWarnedSkeletons;
+var TempFogColor, TmpMorphInfluencers, _NonLightVertexUniformBufferCount = 4, _LightBudgetWarnedEngines, _BoneUniformBaseReserve = 40, _BoneUniformMultiviewReserve = 64, _BoneUniformBudgetCheckedSignature, _BoneUniformBudgetWarnedSkeletons, EffectDefineCaches;
 var init_materialHelper_functions = __esm(() => {
   init_logger();
   init_engineStore();
@@ -33926,6 +34059,7 @@ var init_materialHelper_functions = __esm(() => {
   _LightBudgetWarnedEngines = new WeakMap;
   _BoneUniformBudgetCheckedSignature = new WeakMap;
   _BoneUniformBudgetWarnedSkeletons = new WeakSet;
+  EffectDefineCaches = /* @__PURE__ */ new Map;
 });
 
 // ../../node_modules/@babylonjs/core/Materials/material.pure.js
@@ -34559,6 +34693,9 @@ var init_material_pure = __esm(() => {
       }
       getAlphaTestTexture() {
         return null;
+      }
+      _getAlphaTestFactor() {
+        return 1;
       }
       markDirty(forceMaterialDirty = false) {
         const meshes = this.getScene().meshes;
@@ -42032,6 +42169,7 @@ class ObjectRenderer {
     this._isFrozen = false;
     this._freezeActiveMeshesCancel = null;
     this._currentSceneCamera = null;
+    this._currentTransformIsStereo = false;
     this._currentViewPassId = 0;
     this.name = name;
     this._scene = scene;
@@ -42089,7 +42227,7 @@ class ObjectRenderer {
     }
     return ubo;
   }
-  _getSceneUBO() {
+  _getSceneUBO(camera) {
     if (this._currentFrameId !== this._engine.frameId) {
       this._currentSceneUBOIndex = 0;
       this._currentFrameId = this._engine.frameId;
@@ -42098,8 +42236,8 @@ class ObjectRenderer {
       this._sceneUBOs = [];
       this._sceneUBOIsMultiview = [];
     }
-    const activeRenderTarget = this._engine._currentRenderTarget;
-    const isMultiview = !!(activeRenderTarget && activeRenderTarget.texture?.isMultiview) || !!this._scene._multiviewSceneUboIsActive;
+    const output = camera?.outputRenderTarget;
+    const isMultiview = !!output && output.getViewCount() > 1;
     if (this._currentSceneUBOIndex >= this._sceneUBOs.length) {
       const index = this._sceneUBOs.length;
       this._sceneUBOs.push(this._createSceneUBO(`Scene ubo #${index} for ${this.name}`, isMultiview));
@@ -42189,10 +42327,11 @@ class ObjectRenderer {
   initRender(viewportWidth, viewportHeight) {
     const camera = this.activeCamera ?? this._scene.activeCamera;
     this._currentSceneCamera = this._scene.activeCamera;
+    this._currentTransformIsStereo = this._scene._transformIsStereo;
     if (this._useUBO) {
-      this._currentSceneUBO = this._scene.getSceneUniformBuffer();
-      this._currentSceneUBO.unbindEffect();
-      this._scene.setSceneUniformBuffer(this._getSceneUBO());
+      this._currentSceneUBO = this._scene._singleViewSceneUbo;
+      this._scene.getSceneUniformBuffer().unbindEffect();
+      this._scene.setSceneUniformBuffer(this._getSceneUBO(camera));
     }
     this.onInitRenderingObservable.notifyObservers(this);
     if (camera) {
@@ -42221,7 +42360,9 @@ class ObjectRenderer {
     }
     scene._activeCamera = this._currentSceneCamera;
     if (this._currentSceneCamera) {
-      if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
+      if (this._currentTransformIsStereo) {
+        scene.updateTransformMatrix();
+      } else if (this.activeCamera && this.activeCamera !== scene.activeCamera) {
         scene.setTransformMatrix(this._currentSceneCamera.getViewMatrix(), this._currentSceneCamera.getProjectionMatrix(true));
       }
       this._engine.setViewport(this._currentSceneCamera.viewport);
@@ -42265,6 +42406,7 @@ class ObjectRenderer {
       }
     } else {
       this.onFastPathRenderObservable.notifyObservers(passIndex);
+      this._engine._issueRenderingGroupClearsAgain();
     }
     if (!skipOnAfterRenderObservable) {
       this.onAfterRenderObservable.notifyObservers(passIndex);
@@ -43103,6 +43245,7 @@ var init_renderTargetTexture_pure = __esm(() => {
   init_observable_pure();
   init_math_vector_pure();
   init_texture_pure();
+  init_thinTexture();
   init_postProcessManager();
   init_abstractEngine_texture_pure();
   init_logger();
@@ -43236,6 +43379,9 @@ var init_renderTargetTexture_pure = __esm(() => {
     set _waitingRenderList(value) {
       this._objectRenderer._waitingRenderList = value;
     }
+    get _eyeLayersTexture() {
+      return this._eyeLayers?.texture ?? null;
+    }
     get renderPassId() {
       return this._objectRenderer.renderPassId;
     }
@@ -43316,6 +43462,9 @@ var init_renderTargetTexture_pure = __esm(() => {
       this._canRescale = true;
       this._renderTarget = null;
       this._dontDisposeObjectRenderer = false;
+      this._eyeLayers = null;
+      this._renderingEyeLayers = false;
+      this._renderEyeLayersInMultiview = false;
       this.boundingBoxPosition = Vector3.Zero();
       this._disableEngineStages = false;
       this._dumpToolsLoading = false;
@@ -43374,9 +43523,9 @@ var init_renderTargetTexture_pure = __esm(() => {
           this._texture.generateMipMaps = false;
         }
         if (this._postProcessManager) {
-          this._postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex, this._postProcesses, this.ignoreCameraViewport);
+          this._postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex, this._postProcesses, this.ignoreCameraViewport, this._currentLayer);
         } else if (this._currentUseCameraPostProcess) {
-          this._scene.postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex);
+          this._scene.postProcessManager._finalizeFrame(false, this._renderTarget ?? undefined, this._currentFaceIndex, undefined, false, this._currentLayer);
         }
         if (!this._disableEngineStages) {
           for (const step of this._scene._afterRenderTargetPostProcessStage) {
@@ -43561,6 +43710,7 @@ var init_renderTargetTexture_pure = __esm(() => {
       const wasCube = this.isCube;
       this._renderTarget?.dispose();
       this._renderTarget = null;
+      this._disposeEyeLayers();
       const scene = this.getScene();
       if (!scene) {
         return;
@@ -43592,10 +43742,17 @@ var init_renderTargetTexture_pure = __esm(() => {
       const viewHistoryIsReadOnly = scene._viewHistoryIsReadOnly;
       scene._viewHistoryIsReadOnly = true;
       this.onBeforeBindObservable.notifyObservers(this);
+      const eyes = this._getMultiviewEyes();
+      if (eyes) {
+        this._objectRenderer.activeCamera = eyes[0];
+      }
       this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
       const isReady = this._objectRenderer._checkReadiness();
       this.onAfterUnbindObservable.notifyObservers(this);
       this._objectRenderer.finishRender();
+      if (eyes) {
+        this._objectRenderer.activeCamera = null;
+      }
       scene._viewHistoryIsReadOnly = viewHistoryIsReadOnly;
       return isReady;
     }
@@ -43613,6 +43770,19 @@ var init_renderTargetTexture_pure = __esm(() => {
       }
       this._objectRenderer.prepareRenderList();
       this.onBeforeBindObservable.notifyObservers(this);
+      const eyes = this._getMultiviewEyes();
+      if (eyes && this._canRenderEyeLayers(useCameraPostProcess)) {
+        this._renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug);
+        this.onAfterUnbindObservable.notifyObservers(this);
+        if (engine._debugPopGroup) {
+          engine._debugPopGroup();
+        }
+        return;
+      }
+      this._disposeEyeLayers();
+      if (eyes) {
+        this._objectRenderer.activeCamera = eyes[0];
+      }
       this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
       if ((this.is2DArray || this.is3D) && !this.isMulti) {
         for (let layer = 0;layer < this.getRenderLayers(); layer++) {
@@ -43632,8 +43802,87 @@ var init_renderTargetTexture_pure = __esm(() => {
       }
       this.onAfterUnbindObservable.notifyObservers(this);
       this._objectRenderer.finishRender();
+      if (eyes) {
+        this._objectRenderer.activeCamera = null;
+      }
       if (engine._debugPopGroup) {
         engine._debugPopGroup();
+      }
+    }
+    _getMultiviewEyes() {
+      const camera = this.getScene()?.activeCamera;
+      if (this.activeCamera || !camera || this.getViewCount() > 1) {
+        return null;
+      }
+      const output = camera.outputRenderTarget;
+      return output && output.getViewCount() > 1 && camera._rigCameras.length > 1 ? camera._rigCameras : null;
+    }
+    _canRenderEyeLayers(useCameraPostProcess) {
+      return this._renderEyeLayersInMultiview && !this.isCube && !this.is2DArray && !this.is3D && !this.isMulti && !this._postProcessManager && !useCameraPostProcess;
+    }
+    _renderEyeLayers(eyes, useCameraPostProcess, dumpForDebug) {
+      const scene = this.getScene();
+      const eyeLayers = this._getEyeLayersRenderTarget(eyes.length);
+      const renderTarget = this._renderTarget;
+      this._renderingEyeLayers = true;
+      try {
+        for (let eye = 0;eye < eyes.length; eye++) {
+          this._objectRenderer.activeCamera = eyes[eye];
+          this._objectRenderer.initRender(this.getRenderWidth(), this.getRenderHeight());
+          scene.incrementRenderId();
+          this._renderTarget = eyeLayers;
+          this._renderToTarget(0, useCameraPostProcess, dumpForDebug, eye, 0);
+          this._renderTarget = renderTarget;
+          scene.resetCachedMaterial();
+          this._objectRenderer.finishRender();
+        }
+      } finally {
+        this._renderTarget = renderTarget;
+        this._objectRenderer.activeCamera = null;
+        this._renderingEyeLayers = false;
+      }
+      if (eyeLayers.texture?.generateMipMaps) {
+        scene.getEngine().generateMipmaps(eyeLayers.texture);
+      }
+    }
+    _getEyeLayersRenderTarget(layers) {
+      const width = this.getRenderWidth();
+      const height = this.getRenderHeight();
+      const samples = this.samples;
+      const current = this._eyeLayers?.renderTarget;
+      if (current && (current.width !== width || current.height !== height || current.layers !== layers)) {
+        this._disposeEyeLayers();
+      }
+      if (!this._eyeLayers) {
+        const { colorAttachment: _colorAttachment, noColorAttachment: _noColorAttachment, ...options } = this._renderTargetOptions;
+        const renderTarget = this.getScene().getEngine().createRenderTargetTexture({ width, height, layers }, { ...options, samples, label: `${this.name} (eyes)` });
+        const texture = new ThinTexture(renderTarget.texture);
+        texture.wrapU = 0;
+        texture.wrapV = 0;
+        this._eyeLayers = { renderTarget, texture };
+        this._markMaterialsDirty();
+      } else if (this._eyeLayers.renderTarget.samples !== samples) {
+        this._eyeLayers.renderTarget.setSamples(samples);
+      }
+      return this._eyeLayers.renderTarget;
+    }
+    _disposeEyeLayers() {
+      if (!this._eyeLayers) {
+        return;
+      }
+      this._eyeLayers.renderTarget.dispose();
+      this._eyeLayers = null;
+      this._markMaterialsDirty();
+    }
+    _markMaterialsDirty() {
+      const materials = this.getScene()?.materials;
+      if (!materials) {
+        return;
+      }
+      for (const material of materials) {
+        if (material.hasTexture(this)) {
+          material.markDirty(true);
+        }
       }
     }
     _bestReflectionRenderTargetDimension(renderDimension, scale) {
@@ -43642,21 +43891,21 @@ var init_renderTargetTexture_pure = __esm(() => {
       const curved = NearestPOT(x + minimum * minimum / (minimum + x));
       return Math.min(FloorPOT(renderDimension), curved);
     }
-    _bindFrameBuffer(faceIndex = 0, layer = 0) {
+    _bindFrameBuffer(faceIndex = 0, layer = 0, forceFullscreenViewport = this.ignoreCameraViewport) {
       const scene = this.getScene();
       if (!scene) {
         return;
       }
       const engine = scene.getEngine();
       if (this._renderTarget) {
-        engine.bindFramebuffer(this._renderTarget, this.isCube ? faceIndex : undefined, undefined, undefined, this.ignoreCameraViewport, 0, layer);
+        engine.bindFramebuffer(this._renderTarget, this.isCube ? faceIndex : undefined, undefined, undefined, forceFullscreenViewport, 0, layer);
       }
     }
     _unbindFrameBuffer(engine, faceIndex) {
       if (!this._renderTarget) {
         return;
       }
-      engine.unBindFramebuffer(this._renderTarget, this.isCube, () => {
+      engine.unBindFramebuffer(this._renderTarget, this.isCube || this._renderingEyeLayers, () => {
         this.onAfterRenderObservable.notifyObservers(faceIndex);
       });
     }
@@ -43671,7 +43920,7 @@ var init_renderTargetTexture_pure = __esm(() => {
         this._bindFrameBuffer(faceIndex, layer);
       }
     }
-    _renderToTarget(faceIndex, useCameraPostProcess, dumpForDebug, layer = 0) {
+    _renderToTarget(faceIndex, useCameraPostProcess, dumpForDebug, layer = 0, passIndex = faceIndex + layer) {
       const scene = this.getScene();
       if (!scene) {
         return;
@@ -43682,7 +43931,7 @@ var init_renderTargetTexture_pure = __esm(() => {
       this._currentUseCameraPostProcess = useCameraPostProcess;
       this._currentDumpForDebug = dumpForDebug;
       this._prepareFrame(scene, faceIndex, layer, useCameraPostProcess);
-      this._objectRenderer.render(faceIndex + layer, true);
+      this._objectRenderer.render(passIndex, true);
       this._unbindFrameBuffer(engine, faceIndex);
       if (this._texture && this.isCube && faceIndex === 5) {
         engine.generateMipMapsForCubemap(this._texture, true);
@@ -43766,10 +44015,12 @@ var init_renderTargetTexture_pure = __esm(() => {
       this._renderTarget?.dispose();
       this._renderTarget = null;
       this._texture = null;
+      this._disposeEyeLayers();
       super.dispose();
     }
     _rebuild() {
       this._objectRenderer._rebuild();
+      this._disposeEyeLayers();
       if (this._postProcessManager) {
         this._postProcessManager._rebuild();
       }
@@ -62669,6 +62920,8 @@ class KhronosTextureContainer2 {
         this._engine._uploadCompressedDataToTextureDirectly(internalTexture, data.transcodedFormat, mipmap.width, mipmap.height, mipmap.data, 0, t);
       }
     }
+    internalTexture.width = data.mipmaps[0].width;
+    internalTexture.height = data.mipmaps[0].height;
     internalTexture._extension = ".ktx2";
     internalTexture.isReady = true;
     this._engine._bindTextureDirectly(oglTexture2D, null);
@@ -64358,6 +64611,63 @@ class WebGPUTextureHelper {
   static IsImageBitmap(imageBitmap) {
     return imageBitmap.close !== undefined;
   }
+  static IsDecodedPixels(image) {
+    return ArrayBuffer.isView(image?.data);
+  }
+  static ValidateDecodedPixels(pixels) {
+    const { width, height } = pixels;
+    if (typeof width !== "number" || typeof height !== "number" || !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
+      throw new Error(`Decoded pixels need a positive integer width and height, not ${width}x${height}.`);
+    }
+    const length = pixels.data?.length;
+    if (length !== width * height * 4) {
+      throw new Error(`Decoded pixels of ${width}x${height} need ${width * height * 4} values, not ${length}.`);
+    }
+  }
+  static IsExternalImageCopyDestination(format, enabledFeatures) {
+    switch (format) {
+      case "r16unorm":
+      case "rg16unorm":
+      case "rgba16unorm":
+        return enabledFeatures.indexOf("texture-formats-tier1") !== -1;
+      case "rg11b10ufloat":
+        return enabledFeatures.indexOf("rg11b10ufloat-renderable") !== -1;
+      case "r8unorm":
+      case "r16float":
+      case "r32float":
+      case "rg8unorm":
+      case "rg16float":
+      case "rg32float":
+      case "rgba8unorm":
+      case "rgba8unorm-srgb":
+      case "bgra8unorm":
+      case "bgra8unorm-srgb":
+      case "rgb10a2unorm":
+      case "rgba16float":
+      case "rgba32float":
+        return true;
+    }
+    return false;
+  }
+  static HasExternalImageCopyUsage(texture) {
+    const required = 16 | 2;
+    return texture.usage === undefined || (texture.usage & required) === required;
+  }
+  static IsPlatformImageData(image) {
+    if (typeof ImageData === "undefined") {
+      return false;
+    }
+    const getData = Object.getOwnPropertyDescriptor(ImageData.prototype, "data")?.get;
+    if (!getData) {
+      return false;
+    }
+    try {
+      getData.call(image);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   static IsImageBitmapArray(imageBitmap) {
     return Array.isArray(imageBitmap) && imageBitmap[0].close !== undefined;
   }
@@ -65338,8 +65648,9 @@ class WebGPUHardwareTexture {
     }
     this._webgpuMSAATexture.length = 0;
   }
-  constructor(_engine, existingTexture = null) {
+  constructor(_engine, existingTexture = null, _ownsTexture = true) {
     this._engine = _engine;
+    this._ownsTexture = _ownsTexture;
     this._originalFormatIsRGB = false;
     this.format = "rgba8unorm";
     this.originalFormat = "rgba8unorm";
@@ -65397,7 +65708,9 @@ class WebGPUHardwareTexture {
     this.viewForWriting = null;
   }
   release() {
-    this._webgpuTexture?.destroy();
+    if (this._ownsTexture) {
+      this._webgpuTexture?.destroy();
+    }
     this.releaseMSAATextures();
     this._copyInvertYTempTexture?.destroy();
     this.reset();
@@ -65427,6 +65740,7 @@ class WebGPUTextureManager {
     this._engine = engine;
     this._device = device;
     this._bufferManager = bufferManager;
+    this._enabledExtensions = enabledExtensions;
     if (enabledExtensions.indexOf("rg11b10ufloat-renderable") !== -1) {
       const keys = Object.keys(renderableTextureFormatToIndex);
       renderableTextureFormatToIndex["rg11b10ufloat"] = renderableTextureFormatToIndex[keys[keys.length - 1]] + 1;
@@ -65436,7 +65750,6 @@ class WebGPUTextureManager {
     this._videoSampler = device.createSampler({ minFilter: "linear" });
     this._ubCopyWithOfst = this._bufferManager.createBuffer(4 * 4, BufferUsage.Uniform | BufferUsage.CopyDst, "UBCopyWithOffset").underlyingResource;
     this._getPipeline("rgba8unorm");
-    this._getVideoPipeline("rgba8unorm");
   }
   _getPipeline(format, type = PipelineType.MipMap, params) {
     const index = type === PipelineType.MipMap ? 1 << 0 : type === PipelineType.MipMap3D ? 1 << 7 : type === PipelineType.MipMap3DFloat32 ? 1 << 8 : type === PipelineType.MipMap3DSint ? 1 << 9 : type === PipelineType.MipMap3DUint ? 1 << 10 : type === PipelineType.InvertYPremultiplyAlpha ? ((params.invertY ? 1 : 0) << 1) + ((params.premultiplyAlpha ? 1 : 0) << 2) : type === PipelineType.Clear ? 1 << 3 : type === PipelineType.InvertYPremultiplyAlphaWithOfst ? ((params.invertY ? 1 : 0) << 4) + ((params.premultiplyAlpha ? 1 : 0) << 5) : type === PipelineType.ResolveDepth ? 1 << 6 : 0;
@@ -66117,7 +66430,68 @@ class WebGPUTextureManager {
       this.updateTexture(imageBitmap, texture, width, height, 1, format, f, 0, invertY, premultiplyAlpha, offsetX, offsetY);
     }
   }
+  static _GetDecodedPixelBytes(pixels, width, height, format, invertY, premultiplyAlpha) {
+    if (pixels.data.BYTES_PER_ELEMENT !== 1) {
+      throw new Error("updateTexture: only 8-bit decoded pixels can be uploaded as raw data.");
+    }
+    const source = new Uint8Array(pixels.data.buffer, pixels.data.byteOffset, pixels.data.byteLength);
+    if (pixels.colorSpace !== undefined && pixels.colorSpace !== "srgb") {
+      throw new Error(`updateTexture: ${pixels.colorSpace} decoded pixels can't be uploaded as raw data.`);
+    }
+    if (pixels.width < width || pixels.height < height) {
+      throw new Error(`updateTexture: the decoded pixels (${pixels.width}x${pixels.height}) are smaller than the ${width}x${height} region to upload.`);
+    }
+    let destination;
+    switch (format) {
+      case "rgba8unorm":
+      case "rgba8unorm-srgb":
+      case "rgba8uint":
+        if (!invertY && !premultiplyAlpha && pixels.width === width) {
+          return new Uint8Array(source.buffer, source.byteOffset, width * height * 4);
+        }
+        destination = new Uint8Array(width * height * 4);
+        break;
+      case "rgba16float":
+        destination = new Uint16Array(width * height * 4);
+        break;
+      case "rgba32float":
+        destination = new Float32Array(width * height * 4);
+        break;
+      default:
+        throw new Error(`updateTexture: decoded pixels can't be uploaded to a ${format} texture as raw data.`);
+    }
+    for (let y = 0;y < height; ++y) {
+      const sourceRow = (invertY ? height - 1 - y : y) * pixels.width * 4;
+      const destinationRow = y * width * 4;
+      if (destination instanceof Uint8Array && !premultiplyAlpha) {
+        destination.set(source.subarray(sourceRow, sourceRow + width * 4), destinationRow);
+        continue;
+      }
+      for (let x = 0;x < width * 4; x += 4) {
+        const alpha = premultiplyAlpha ? source[sourceRow + x + 3] / 255 : 1;
+        for (let channel = 0;channel < 4; ++channel) {
+          const value = source[sourceRow + x + channel] / 255 * (channel < 3 ? alpha : 1);
+          const index = destinationRow + x + channel;
+          if (destination instanceof Uint8Array) {
+            destination[index] = Math.round(value * 255);
+          } else if (destination instanceof Uint16Array) {
+            destination[index] = ToHalfFloat(value);
+          } else {
+            destination[index] = value;
+          }
+        }
+      }
+    }
+    return new Uint8Array(destination.buffer);
+  }
   updateTexture(imageBitmap, texture, width, height, layers, format, faceIndex = 0, mipLevel = 0, invertY = false, premultiplyAlpha = false, offsetX = 0, offsetY = 0, allowGPUOptimization) {
+    const decodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap) ? imageBitmap : null;
+    if (decodedPixels) {
+      WebGPUTextureHelper.ValidateDecodedPixels(decodedPixels);
+      if ((layers || 1) > 1) {
+        throw new Error(`updateTexture: decoded pixels hold a single layer and can't be uploaded to ${layers} layers.`);
+      }
+    }
     const gpuTexture = WebGPUTextureHelper.IsInternalTexture(texture) ? texture._hardwareTexture.underlyingResource : texture;
     const blockInformation = WebGPUTextureHelper.GetBlockInformationFromFormat(format);
     const gpuOrHdwTexture = WebGPUTextureHelper.IsInternalTexture(texture) ? texture._hardwareTexture : texture;
@@ -66136,6 +66510,21 @@ class WebGPUTextureManager {
       height: Math.ceil(height / blockInformation.height) * blockInformation.height,
       depthOrArrayLayers: layers || 1
     };
+    if (decodedPixels) {
+      if (typeof this._device.queue.copyExternalImageToTexture === "function" && WebGPUTextureHelper.IsExternalImageCopyDestination(format, this._enabledExtensions) && WebGPUTextureHelper.HasExternalImageCopyUsage(gpuTexture) && WebGPUTextureHelper.IsPlatformImageData(decodedPixels)) {
+        try {
+          this._device.queue.copyExternalImageToTexture({ source: decodedPixels, flipY: invertY }, textureCopyView, textureExtent);
+          return;
+        } catch (e) {
+          if (!(e instanceof TypeError)) {
+            throw e;
+          }
+        }
+      }
+      imageBitmap = WebGPUTextureManager._GetDecodedPixelBytes(decodedPixels, width, height, format, invertY, premultiplyAlpha);
+      invertY = false;
+      premultiplyAlpha = false;
+    }
     if (imageBitmap.byteLength !== undefined) {
       imageBitmap = imageBitmap;
       const bytesPerRow = Math.ceil(width / blockInformation.width) * blockInformation.length;
@@ -66170,8 +66559,8 @@ class WebGPUTextureManager {
         }
       }
     } else {
-      imageBitmap = imageBitmap;
-      this._device.queue.copyExternalImageToTexture({ source: imageBitmap, flipY: invertY }, textureCopyView, textureExtent);
+      const source = imageBitmap;
+      this._device.queue.copyExternalImageToTexture({ source, flipY: invertY }, textureCopyView, textureExtent);
     }
   }
   updateMipLevelCountForInternalTexture(texture, mipLevelCount) {
@@ -70118,6 +70507,17 @@ var init_webgpuMaterialContext = __esm(() => {
 
 // ../../node_modules/@babylonjs/core/Engines/WebGPU/webgpuDrawContext.js
 class WebGPUDrawContext {
+  _invalidateFastBundles() {
+    this.fastBundle = undefined;
+    this._fastBundlePipeline = undefined;
+    this._fastBundleWithoutColorWrite = undefined;
+    this._fastBundleWithoutColorWritePipeline = undefined;
+    this._previousFastBundle = undefined;
+    this._previousFastBundlePipeline = undefined;
+    this._previousFastBundleWithoutColorWrite = undefined;
+    this._previousFastBundleWithoutColorWritePipeline = undefined;
+    this._fastBundleDraw = undefined;
+  }
   isDirty(materialContextUpdateId) {
     return this._isDirty || this._materialContextUpdateId !== materialContextUpdateId;
   }
@@ -70180,20 +70580,20 @@ class WebGPUDrawContext {
     this._externalIndirectDrawBuffer = buffer;
     this._externalIndirectDrawByteOffset = offset;
     this._isDirty = true;
-    this.fastBundle = undefined;
+    this._invalidateFastBundles();
   }
   reset() {
     this._releaseUniformBufferSlots();
     this.buffers = {};
     this._isDirty = true;
     this._materialContextUpdateId = 0;
-    this.fastBundle = undefined;
+    this._invalidateFastBundles();
     this._recordedDraw = undefined;
     this.bindGroups = undefined;
     this._vertexPullingEnabled = false;
   }
   _invalidateVertexBuffers() {
-    this.fastBundle = undefined;
+    this._invalidateFastBundles();
     this._vertexPullingEnabled = false;
   }
   setBuffer(name, buffer) {
@@ -70253,7 +70653,7 @@ class WebGPUDrawContext {
       this.indirectDrawBuffer = undefined;
       this._indirectDrawData = undefined;
     }
-    this.fastBundle = undefined;
+    this._invalidateFastBundles();
     this._recordedDraw = undefined;
     this.bindGroups = undefined;
     this.buffers = undefined;
@@ -70527,6 +70927,9 @@ var init_clearQuad_fragment = __esm(() => {
 
 // ../../node_modules/@babylonjs/core/Engines/WebGPU/webgpuClearQuad.pure.js
 class WebGPUClearQuad {
+  static async LoadShadersAsync() {
+    await Promise.all([Promise.resolve().then(() => (init_clearQuad_vertex(), exports_clearQuad_vertex)), Promise.resolve().then(() => (init_clearQuad_fragment(), exports_clearQuad_fragment))]);
+  }
   setDepthStencilFormat(format) {
     this._depthTextureFormat = format;
     this._cacheRenderPipeline.setDepthStencilFormat(format);
@@ -70547,8 +70950,25 @@ class WebGPUClearQuad {
     this._cacheRenderPipeline = new WebGPUCacheRenderPipelineTree(this._device, emptyVertexBuffer);
     this._cacheRenderPipeline.setDepthTestEnabled(false);
     this._cacheRenderPipeline.setStencilReadMask(255);
-    this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, 1, async () => {
-      await Promise.all([Promise.resolve().then(() => (init_clearQuad_vertex(), exports_clearQuad_vertex)), Promise.resolve().then(() => (init_clearQuad_fragment(), exports_clearQuad_fragment))]);
+    this._effect = engine.createEffect("clearQuad", [], ["color", "depthValue"], undefined, undefined, undefined, undefined, undefined, undefined, 1);
+  }
+  async whenReadyAsync() {
+    const effect = this._effect;
+    if (effect.isReady()) {
+      return;
+    }
+    const compilationError = effect.getCompilationError();
+    if (compilationError) {
+      throw new Error(`WebGPU clear quad effect failed to initialize: ${compilationError}`);
+    }
+    await new Promise((resolve, reject) => {
+      const failed = effect.onErrorObservable.addOnce(() => {
+        reject(new Error(`WebGPU clear quad effect failed to initialize: ${effect.getCompilationError()}`));
+      });
+      effect.executeWhenCompiled(() => {
+        failed.remove(true);
+        resolve();
+      });
     });
   }
   clear(renderPass, clearColor, clearDepth, clearStencil, sampleCount = 1) {
@@ -70872,7 +71292,7 @@ class WebGPUQuerySet {
       this._dstBuffers[this._dstBuffers.length] = buffer;
       return arrayBuf;
     } catch (err) {
-      if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
+      if (this._readbackWasAborted(err, engineId)) {
         return null;
       }
       throw err;
@@ -70895,8 +71315,8 @@ class WebGPUQuerySet {
       this._dstBuffers[this._dstBuffers.length] = buffer;
       return value;
     } catch (err) {
-      if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-        return 0;
+      if (this._readbackWasAborted(err, engineId)) {
+        return null;
       }
       throw err;
     }
@@ -70918,11 +71338,14 @@ class WebGPUQuerySet {
       this._dstBuffers[this._dstBuffers.length] = buffer;
       return value;
     } catch (err) {
-      if (this._engine.isDisposed || this._engine.uniqueId !== engineId) {
-        return 0;
+      if (this._readbackWasAborted(err, engineId)) {
+        return null;
       }
       throw err;
     }
+  }
+  _readbackWasAborted(err, engineId) {
+    return this._engine.isDisposed || this._engine.uniqueId !== engineId || err?.name === "AbortError";
   }
   dispose() {
     this._querySet.destroy();
@@ -71003,7 +71426,9 @@ Make sure timestamp query is supported and enabled in your browser.`);
     }
     const currentFrameId = this._engine.frameId;
     this._measureDuration.stopPass(index, this._engine._renderEncoder).then((duration_) => {
-      gpuPerfCounter._addDuration(currentFrameId, duration_ !== null && duration_ > 0 ? duration_ : 0);
+      if (duration_ !== null) {
+        gpuPerfCounter._addDuration(currentFrameId, duration_ > 0 ? duration_ : 0);
+      }
     });
   }
   dispose() {
@@ -71185,6 +71610,10 @@ class WebGPUSnapshotRendering {
     this._play = false;
     this._playBundleListIndex = 0;
     this._allBundleLists = [];
+    this._allClearSequences = [];
+    this._clearSequence = null;
+    this._clearSequenceDepth = 0;
+    this._playClearSequenceIndex = 0;
     this._recordingInvalidated = false;
     this._skipNextRenderPass = false;
     this._enabled = false;
@@ -71204,7 +71633,7 @@ class WebGPUSnapshotRendering {
   }
   set enabled(activate) {
     this._log("enabled", `activate=${activate}, mode=${this._mode}`);
-    this._allBundleLists.length = 0;
+    this._discardRecording();
     this._recordingInvalidated = false;
     this._skipNextRenderPass = false;
     if (this._record) {
@@ -71234,7 +71663,7 @@ class WebGPUSnapshotRendering {
     if (this._bundleList.isEmpty) {
       this._skipNextRenderPass = true;
     } else {
-      this._allBundleLists.length = 0;
+      this._discardRecording();
       this._recordingInvalidated = true;
     }
   }
@@ -71242,8 +71671,35 @@ class WebGPUSnapshotRendering {
     if (!this._record) {
       return;
     }
-    this._allBundleLists.length = 0;
+    this._discardRecording();
     this._recordingInvalidated = true;
+  }
+  beginClearSequence() {
+    if (!this._record) {
+      return;
+    }
+    if (this._clearSequenceDepth++ === 0) {
+      this._clearSequence = { clears: [], passWasOpenAtEnd: false };
+      this._allClearSequences.push(this._clearSequence);
+    }
+  }
+  endClearSequence(passIsOpen) {
+    if (this._clearSequenceDepth === 0) {
+      return;
+    }
+    if (--this._clearSequenceDepth === 0 && this._clearSequence) {
+      this._clearSequence.passWasOpenAtEnd = passIsOpen;
+      this._clearSequence = null;
+    }
+  }
+  get recordedClears() {
+    return this._clearSequence ? this._clearSequence.clears : null;
+  }
+  nextClearSequence() {
+    if (!this._play || this._playClearSequenceIndex >= this._allClearSequences.length) {
+      return null;
+    }
+    return this._allClearSequences[this._playClearSequenceIndex++];
   }
   endRenderPass(currentRenderPass) {
     if (!this._record && !this._play) {
@@ -71282,7 +71738,7 @@ class WebGPUSnapshotRendering {
     if (this._record) {
       if (this._recordingInvalidated) {
         this._recordingInvalidated = false;
-        this._allBundleLists.length = 0;
+        this._discardRecording();
         this._log("endFrame", "recording invalidated, recording the next frame");
       } else {
         this._record = false;
@@ -71292,6 +71748,15 @@ class WebGPUSnapshotRendering {
       }
     }
     this._playBundleListIndex = 0;
+    this._playClearSequenceIndex = 0;
+    this._clearSequence = null;
+    this._clearSequenceDepth = 0;
+  }
+  _discardRecording() {
+    this._allBundleLists.length = 0;
+    this._allClearSequences.length = 0;
+    this._clearSequence = null;
+    this._clearSequenceDepth = 0;
   }
   reset() {
     this._log("reset", "called");
@@ -71966,11 +72431,15 @@ var init_webgpuEngine_pure = __esm(() => {
     get currentSampleCount() {
       return this._currentRenderTarget ? this._currentRenderTarget.samples : this._mainPassSampleCount;
     }
-    static CreateAsync(canvas, options = {}) {
+    static async CreateAsync(canvas, options = {}) {
       const engine = new WebGPUEngine(canvas, options);
-      return new Promise((resolve) => {
-        engine.initAsync(options.glslangOptions, options.twgslOptions).then(() => resolve(engine));
-      });
+      try {
+        await engine.initAsync(options.glslangOptions, options.twgslOptions);
+        return engine;
+      } catch (error) {
+        engine.dispose();
+        throw error;
+      }
     }
     constructor(canvas, options = {}) {
       RegisterAbstractEngineDom();
@@ -72103,7 +72572,7 @@ var init_webgpuEngine_pure = __esm(() => {
       this.uniqueId = WebGPUEngine._InstanceId++;
       this._glslangOptions = glslangOptions;
       this._twgslOptions = twgslOptions;
-      return navigator.gpu.requestAdapter(this._options).then(async (adapter) => {
+      return Promise.all([navigator.gpu.requestAdapter(this._options), WebGPUClearQuad.LoadShadersAsync()]).then(async ([adapter]) => {
         if (!adapter) {
           throw "Could not retrieve a WebGPU adapter (adapter is null or undefined).";
         } else {
@@ -72180,7 +72649,7 @@ var init_webgpuEngine_pure = __esm(() => {
             });
           });
         }
-      }).then(() => {
+      }).then(async () => {
         this._initializeLimits();
         this._bufferManager = new WebGPUBufferManager(this, this._device);
         this._textureHelper = new WebGPUTextureManager(this, this._device, this._bufferManager, this._deviceEnabledExtensions);
@@ -72214,6 +72683,7 @@ var init_webgpuEngine_pure = __esm(() => {
         this._depthCullingState.depthMask = true;
         this._textureHelper.setCommandEncoder(this._uploadEncoder);
         this._clearQuad = new WebGPUClearQuad(this._device, this, this._emptyVertexBuffer);
+        await this._clearQuad.whenReadyAsync();
         this._defaultDrawContext = this.createDrawContext();
         this._currentDrawContext = this._defaultDrawContext;
         this._defaultMaterialContext = this.createMaterialContext();
@@ -72763,6 +73233,64 @@ var init_webgpuEngine_pure = __esm(() => {
         }
       }
     }
+    _beginRenderingGroups() {
+      this._snapshotRendering.beginClearSequence();
+    }
+    _endRenderingGroups() {
+      this._snapshotRendering.endClearSequence(!!this._currentRenderPass);
+    }
+    _clearBetweenRenderingGroups(depth, stencil) {
+      this._snapshotRendering.recordedClears?.push({
+        depth,
+        stencil,
+        passWasOpen: !!this._currentRenderPass,
+        scissor: this._scissorIsActive() ? [this._scissorCached.x, this._scissorCached.y, this._scissorCached.z, this._scissorCached.w] : null
+      });
+      this.clear(null, false, depth, stencil);
+    }
+    _issueRenderingGroupClearsAgain() {
+      const sequence = this._snapshotRendering.nextClearSequence();
+      if (!sequence) {
+        return;
+      }
+      const clears = sequence.clears;
+      for (let index = 0;index < clears.length; index++) {
+        const clear = clears[index];
+        if ((clear.passWasOpen || clear.scissor) && !this._currentRenderPass) {
+          this._getCurrentRenderPass();
+        }
+        if (clear.stencil) {
+          this._clearStencilValue = 0;
+        }
+        const scissor = clear.scissor;
+        if (!scissor) {
+          if (this._currentRenderTarget) {
+            this._startRenderTargetRenderPass(this._currentRenderTarget, true, null, clear.depth, clear.stencil);
+          } else {
+            this._startMainRenderPass(true, null, clear.depth, clear.stencil);
+          }
+        } else if (this.compatibilityMode) {
+          const cached = this._scissorCached;
+          const x = cached.x;
+          const y = cached.y;
+          const z = cached.z;
+          const w = cached.w;
+          cached.x = scissor[0];
+          cached.y = scissor[1];
+          cached.z = scissor[2];
+          cached.w = scissor[3];
+          this._applyScissor(null);
+          this._clearFullQuad(null, clear.depth, clear.stencil);
+          cached.x = x;
+          cached.y = y;
+          cached.z = z;
+          cached.w = w;
+        }
+      }
+      if (sequence.passWasOpenAtEnd && !this._currentRenderPass) {
+        this._getCurrentRenderPass();
+      }
+    }
     _clearFullQuad(clearColor, clearDepth, clearStencil) {
       this._flushRenderPassCommands();
       const renderPass = !this.compatibilityMode ? null : this._getCurrentRenderPass();
@@ -73251,9 +73779,16 @@ var init_webgpuEngine_pure = __esm(() => {
       }
       return texture;
     }
+    _isUploadableDecodedPixels(buffer) {
+      return WebGPUTextureHelper.IsDecodedPixels(buffer);
+    }
     createTexture(url, noMipmap, invertY, scene, samplingMode = 3, onLoad = null, onError = null, buffer = null, fallback = null, format = null, forcedExtension = null, mimeType, loaderOptions, creationFlags, useSRGBBuffer) {
       return this._createTextureBase(url, noMipmap, invertY, scene, samplingMode, onLoad, onError, (texture, extension, scene, img, invertY, noMipmap, isCompressed, processFunction) => {
         const imageBitmap = img;
+        const isDecodedPixels = WebGPUTextureHelper.IsDecodedPixels(imageBitmap);
+        if (isDecodedPixels) {
+          WebGPUTextureHelper.ValidateDecodedPixels(imageBitmap);
+        }
         texture.baseWidth = imageBitmap.width;
         texture.baseHeight = imageBitmap.height;
         texture.width = imageBitmap.width;
@@ -73261,11 +73796,20 @@ var init_webgpuEngine_pure = __esm(() => {
         texture.format = texture.format !== -1 ? texture.format : format ?? 5;
         texture.type = texture.type !== -1 ? texture.type : 0;
         texture._creationFlags = creationFlags ?? 0;
+        if (isDecodedPixels && !noMipmap && (texture.format === 8 || texture.format === 9 || texture.format === 10 || texture.format === 11)) {
+          throw new Error("WebGPU engine: can't generate mipmaps for an integer texture. Load decoded pixels into it with noMipmap set to true.");
+        }
         processFunction(texture.width, texture.height, imageBitmap, extension, texture, () => {});
         if (!texture._hardwareTexture?.underlyingResource) {
           const gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture, imageBitmap.width, imageBitmap.height, undefined, creationFlags);
-          if (WebGPUTextureHelper.IsImageBitmap(imageBitmap)) {
-            this._textureHelper.updateTexture(imageBitmap, texture, imageBitmap.width, imageBitmap.height, texture.depth, gpuTextureWrapper.format, 0, 0, invertY, false, 0, 0);
+          if (isDecodedPixels || WebGPUTextureHelper.IsImageBitmap(imageBitmap)) {
+            try {
+              this._textureHelper.updateTexture(imageBitmap, texture, imageBitmap.width, imageBitmap.height, texture.depth, gpuTextureWrapper.format, 0, 0, invertY, false, 0, 0);
+            } catch (e) {
+              texture._hardwareTexture = null;
+              this._textureHelper.releaseHardwareTexture(gpuTextureWrapper);
+              throw e;
+            }
             if (!noMipmap && !isCompressed) {
               this._generateMipmaps(texture, this._uploadEncoder);
             }
@@ -73281,8 +73825,8 @@ var init_webgpuEngine_pure = __esm(() => {
         texture.onLoadedObservable.clear();
       }, () => false, buffer, fallback, format, forcedExtension, mimeType, loaderOptions, useSRGBBuffer);
     }
-    wrapWebGPUTexture(texture) {
-      const hardwareTexture = new WebGPUHardwareTexture(this, texture);
+    wrapWebGPUTexture(texture, ownsTexture = true) {
+      const hardwareTexture = new WebGPUHardwareTexture(this, texture, ownsTexture);
       hardwareTexture.format = texture.format;
       hardwareTexture.originalFormat = texture.format;
       const internalTexture = new InternalTexture(this, 15, true);
@@ -73491,7 +74035,7 @@ var init_webgpuEngine_pure = __esm(() => {
       if (!texture._hardwareTexture?.underlyingResource) {
         gpuTextureWrapper = this._textureHelper.createGPUTextureForInternalTexture(texture);
       }
-      if (image instanceof HTMLImageElement) {
+      if (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) {
         throw "WebGPU engine: HTMLImageElement not supported in _uploadImageToTexture!";
       }
       const bitmap = image;
@@ -74073,28 +74617,13 @@ var init_webgpuEngine_pure = __esm(() => {
         this._reportDrawCall();
         return;
       }
-      if (!this.compatibilityMode && (this._currentDrawContext.isDirty(this._currentMaterialContext.updateId) || this._currentMaterialContext.isDirty || this._currentMaterialContext.forceBindGroupCreation)) {
-        this._currentDrawContext.fastBundle = undefined;
+      const forceBindGroupCreation = !this.compatibilityMode && this._currentMaterialContext.forceBindGroupCreation;
+      if (!this.compatibilityMode && (forceBindGroupCreation || this._currentDrawContext.isDirty(this._currentMaterialContext.updateId) || this._currentMaterialContext.isDirty)) {
+        this._currentDrawContext._invalidateFastBundles();
       }
-      const useFastPath = !this.compatibilityMode && this._currentDrawContext.fastBundle;
       let renderPass2 = renderPass;
-      if (useFastPath || this._snapshotRendering.record) {
+      if (this._snapshotRendering.record) {
         this._applyRenderPassChanges(bundleList);
-        if (!this._snapshotRendering.record) {
-          if (this.asynchronousPipelineCreation && this._drawsMayWait && this._lastPipelineWaitFrameId >= this.frameId - 1) {
-            const waitOwner = this._pipelineWaitOwner;
-            if (waitOwner && waitOwner._pipelinePendingFrameId >= this.frameId - 1) {
-              return;
-            }
-          }
-          this._counters.numBundleReuseNonCompatMode++;
-          if (this._currentDrawContext.indirectDrawBuffer && !this._currentDrawContext._externalIndirectDrawBuffer) {
-            this._currentDrawContext.setIndirectData(count, instancesCount || 1, start);
-          }
-          bundleList.addBundle(this._currentDrawContext.fastBundle);
-          this._reportDrawCall();
-          return;
-        }
         renderPass2 = bundleList.getBundleEncoder(this._cacheRenderPipeline.colorFormats, this._depthTextureFormat, this.currentSampleCount);
         bundleList.numDrawCalls++;
       }
@@ -74114,8 +74643,43 @@ var init_webgpuEngine_pure = __esm(() => {
       } else {
         pipeline = this._cacheRenderPipeline.getRenderPipeline(fillMode, this._currentEffect, this.currentSampleCount, textureState);
       }
-      const bindGroups = this._cacheBindGroups.getBindGroups(webgpuPipelineContext, this._currentDrawContext, this._currentMaterialContext);
+      const nonCompatMode = !this.compatibilityMode && !this._snapshotRendering.record;
+      const cacheFastBundle = nonCompatMode && !forceBindGroupCreation;
+      const drawContext = this._currentDrawContext;
       const vertexBuffers = this._cacheRenderPipeline.vertexBuffers;
+      const indexed = drawKind === WebGPURenderPassDrawKind.INDEXED;
+      const instances = instancesCount || 1;
+      const indexBuffer = this._currentIndexBuffer;
+      const indexFormat = indexBuffer?.is32Bits ? "uint32" : "uint16";
+      const externalIndirectDrawBuffer = drawContext._externalIndirectDrawBuffer;
+      const indirectDrawBuffer = externalIndirectDrawBuffer ? externalIndirectDrawBuffer.underlyingResource : nonCompatMode || drawContext._enableIndirectDrawInCompatMode ? drawContext.indirectDrawBuffer ?? null : null;
+      const indirectDrawByteOffset = externalIndirectDrawBuffer ? drawContext._externalIndirectDrawByteOffset : 0;
+      if (cacheFastBundle) {
+        this._validateFastBundleDraw(indexBuffer?.underlyingResource ?? null, indexFormat, indirectDrawBuffer, indirectDrawByteOffset, indexed, count, instances, start);
+        let fastBundle;
+        if (this._colorWriteLocal) {
+          if (drawContext._fastBundlePipeline === pipeline) {
+            fastBundle = drawContext.fastBundle;
+          } else if (drawContext.fastBundle && drawContext._previousFastBundlePipeline === pipeline) {
+            fastBundle = drawContext._previousFastBundle;
+          }
+        } else if (drawContext._fastBundleWithoutColorWritePipeline === pipeline) {
+          fastBundle = drawContext._fastBundleWithoutColorWrite;
+        } else if (drawContext._fastBundleWithoutColorWrite && drawContext._previousFastBundleWithoutColorWritePipeline === pipeline) {
+          fastBundle = drawContext._previousFastBundleWithoutColorWrite;
+        }
+        if (fastBundle) {
+          this._applyRenderPassChanges(bundleList);
+          this._counters.numBundleReuseNonCompatMode++;
+          if (indirectDrawBuffer && !externalIndirectDrawBuffer) {
+            drawContext.setIndirectData(count, instances, start);
+          }
+          bundleList.addBundle(fastBundle);
+          this._reportDrawCall();
+          return;
+        }
+      }
+      const bindGroups = this._cacheBindGroups.getBindGroups(webgpuPipelineContext, drawContext, this._currentMaterialContext);
       if (this._recordedDrawContext) {
         if (this._recordedDrawContext === this._currentDrawContext) {
           this._keepRecordedDraw(pipeline, bindGroups, drawKind, count, instancesCount, start);
@@ -74133,13 +74697,9 @@ var init_webgpuEngine_pure = __esm(() => {
           });
         }
       }
-      const nonCompatMode = !this.compatibilityMode && !this._snapshotRendering.record;
-      const externalIndirectDrawBuffer = this._currentDrawContext._externalIndirectDrawBuffer;
-      const indirectDrawBuffer = externalIndirectDrawBuffer ? externalIndirectDrawBuffer.underlyingResource : (nonCompatMode || this._currentDrawContext._enableIndirectDrawInCompatMode) && this._currentDrawContext.indirectDrawBuffer ? this._currentDrawContext.indirectDrawBuffer : null;
       if (indirectDrawBuffer && !externalIndirectDrawBuffer) {
-        this._currentDrawContext.setIndirectData(count, instancesCount || 1, start);
+        drawContext.setIndirectData(count, instances, start);
       }
-      const indirectDrawByteOffset = externalIndirectDrawBuffer ? this._currentDrawContext._externalIndirectDrawByteOffset : 0;
       const commandBatching = this._renderPassCommandRecorderProvider && this._renderPassCommandBatching;
       if (commandBatching && this.compatibilityMode && !this._snapshotRendering.record) {
         let drawCommand;
@@ -74168,8 +74728,8 @@ var init_webgpuEngine_pure = __esm(() => {
         commandBatching.batcher.flush();
       }
       renderPass2.setPipeline(pipeline);
-      if (this._currentIndexBuffer) {
-        renderPass2.setIndexBuffer(this._currentIndexBuffer.underlyingResource, this._currentIndexBuffer.is32Bits ? "uint32" : "uint16", 0);
+      if (indexBuffer) {
+        renderPass2.setIndexBuffer(indexBuffer.underlyingResource, indexFormat, 0);
       }
       for (let index = 0;index < vertexBuffers.length; index++) {
         const vertexBuffer = vertexBuffers[index];
@@ -74182,21 +74742,78 @@ var init_webgpuEngine_pure = __esm(() => {
         renderPass2.setBindGroup(i, bindGroups[i]);
       }
       if (indirectDrawBuffer) {
-        if (drawKind === WebGPURenderPassDrawKind.INDEXED) {
+        if (indexed) {
           renderPass2.drawIndexedIndirect(indirectDrawBuffer, indirectDrawByteOffset);
         } else {
           renderPass2.drawIndirect(indirectDrawBuffer, indirectDrawByteOffset);
         }
-      } else if (drawKind === WebGPURenderPassDrawKind.INDEXED) {
-        renderPass2.drawIndexed(count, instancesCount || 1, start, 0, 0);
+      } else if (indexed) {
+        renderPass2.drawIndexed(count, instances, start, 0, 0);
       } else {
-        renderPass2.draw(count, instancesCount || 1, start, 0);
+        renderPass2.draw(count, instances, start, 0);
       }
       if (nonCompatMode) {
-        this._currentDrawContext.fastBundle = renderPass2.finish();
-        bundleList.addBundle(this._currentDrawContext.fastBundle);
+        const bundle = renderPass2.finish();
+        if (cacheFastBundle) {
+          if (this._colorWriteLocal) {
+            drawContext._previousFastBundle = drawContext.fastBundle;
+            drawContext._previousFastBundlePipeline = drawContext._fastBundlePipeline;
+            drawContext.fastBundle = bundle;
+            drawContext._fastBundlePipeline = pipeline;
+          } else {
+            drawContext._previousFastBundleWithoutColorWrite = drawContext._fastBundleWithoutColorWrite;
+            drawContext._previousFastBundleWithoutColorWritePipeline = drawContext._fastBundleWithoutColorWritePipeline;
+            drawContext._fastBundleWithoutColorWrite = bundle;
+            drawContext._fastBundleWithoutColorWritePipeline = pipeline;
+          }
+        }
+        bundleList.addBundle(bundle);
       }
       this._reportDrawCall();
+    }
+    _validateFastBundleDraw(indexBuffer, indexFormat, indirectBuffer, indirectByteOffset, indexed, count, instances, start) {
+      const context = this._currentDrawContext;
+      const draw = context._fastBundleDraw;
+      const vertexBuffers = this._cacheRenderPipeline.vertexBuffers;
+      if (draw && draw.indexBuffer === indexBuffer && draw.indexFormat === indexFormat && draw.indirectBuffer === indirectBuffer && draw.indirectByteOffset === indirectByteOffset && draw.indexed === indexed && (indirectBuffer || draw.count === count && draw.instances === instances && draw.start === start) && draw.vertexBuffers.length === vertexBuffers.length) {
+        let i = 0;
+        for (;i < vertexBuffers.length; i++) {
+          const vertexBuffer = vertexBuffers[i];
+          if (draw.vertexBuffers[i] !== (vertexBuffer.effectiveBuffer?.underlyingResource ?? null) || draw.vertexOffsets[i] !== (vertexBuffer._validOffsetRange ? 0 : vertexBuffer.byteOffset)) {
+            break;
+          }
+        }
+        if (i === vertexBuffers.length) {
+          return;
+        }
+      }
+      context._invalidateFastBundles();
+      const next = context._fastBundleDraw = draw ?? {
+        indexBuffer,
+        indexFormat,
+        indirectBuffer,
+        indirectByteOffset,
+        indexed,
+        count,
+        instances,
+        start,
+        vertexBuffers: [],
+        vertexOffsets: []
+      };
+      next.indexBuffer = indexBuffer;
+      next.indexFormat = indexFormat;
+      next.indirectBuffer = indirectBuffer;
+      next.indirectByteOffset = indirectByteOffset;
+      next.indexed = indexed;
+      next.count = count;
+      next.instances = instances;
+      next.start = start;
+      next.vertexBuffers.length = next.vertexOffsets.length = vertexBuffers.length;
+      for (let i = 0;i < vertexBuffers.length; i++) {
+        const vertexBuffer = vertexBuffers[i];
+        next.vertexBuffers[i] = vertexBuffer.effectiveBuffer?.underlyingResource ?? null;
+        next.vertexOffsets[i] = vertexBuffer._validOffsetRange ? 0 : vertexBuffer.byteOffset;
+      }
     }
     _keepRecordedDraw(pipeline, bindGroups, drawKind, count, instancesCount, start) {
       const drawContext = this._currentDrawContext;
@@ -90458,7 +91075,7 @@ __export(exports_depth_fragment, {
   depthPixelShaderWGSL: () => depthPixelShaderWGSL
 });
 var name306 = "depthPixelShader", shader306 = `#ifdef ALPHATEST
-varying vUV: vec2f;var diffuseSamplerSampler: sampler;var diffuseSampler: texture_2d<f32>;
+varying vUV: vec2f;var diffuseSamplerSampler: sampler;var diffuseSampler: texture_2d<f32>;uniform alphaCutOff: f32;uniform alphaTestFactor: f32;
 #endif
 #include<clipPlaneFragmentDeclaration>
 varying vDepthMetric: f32;
@@ -90473,7 +91090,7 @@ varying vViewPos: vec4f;
 fn main(input: FragmentInputs)->FragmentOutputs {
 #include<clipPlaneFragment>
 #ifdef ALPHATEST
-if (textureSample(diffuseSampler,diffuseSamplerSampler,input.vUV).a<0.4) {discard;}
+if (textureSample(diffuseSampler,diffuseSamplerSampler,input.vUV).a*uniforms.alphaTestFactor<uniforms.alphaCutOff) {discard;}
 #endif
 #ifdef STORE_CAMERASPACE_Z
 #ifdef PACKED
@@ -90625,7 +91242,7 @@ __export(exports_depth_fragment2, {
   depthPixelShader: () => depthPixelShader
 });
 var name309 = "depthPixelShader", shader309 = `#ifdef ALPHATEST
-varying vec2 vUV;uniform sampler2D diffuseSampler;
+varying vec2 vUV;uniform sampler2D diffuseSampler;uniform float alphaCutOff;uniform float alphaTestFactor;
 #endif
 #include<clipPlaneFragmentDeclaration>
 varying float vDepthMetric;
@@ -90640,7 +91257,7 @@ void main(void)
 {
 #include<clipPlaneFragment>
 #ifdef ALPHATEST
-if (texture2D(diffuseSampler,vUV).a<0.4)
+if (texture2D(diffuseSampler,vUV).a*alphaTestFactor<alphaCutOff)
 discard;
 #endif
 #ifdef STORE_CAMERASPACE_Z
@@ -92309,6 +92926,8 @@ var init_pbrSubSurfaceConfiguration = __esm(() => {
       this.SS_ALBEDOFORTRANSLUCENCYTINT = false;
       this.SS_USE_LOCAL_REFRACTIONMAP_CUBIC = false;
       this.SS_USE_THICKNESS_AS_DEPTH = false;
+      this.SS_REFRACTIONMAP_EYE_LAYERS = false;
+      this.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
       this.SS_USE_GLTF_TEXTURES = false;
       this.SS_APPLY_ALBEDO_AFTER_SUBSURFACE = false;
       this.SS_TRANSLUCENCY_LEGACY = false;
@@ -92667,6 +93286,8 @@ var init_pbrSubSurfaceConfiguration = __esm(() => {
           defines.SS_ALBEDOFORTRANSLUCENCYTINT = false;
           defines.SS_USE_LOCAL_REFRACTIONMAP_CUBIC = false;
           defines.SS_USE_THICKNESS_AS_DEPTH = false;
+          defines.SS_REFRACTIONMAP_EYE_LAYERS = false;
+          defines.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP = false;
           defines.SS_USE_GLTF_TEXTURES = false;
           defines.SS_TRANSLUCENCYCOLOR_TEXTURE = false;
           defines.SS_TRANSLUCENCYCOLOR_TEXTUREDIRECTUV = 0;
@@ -92743,6 +93364,13 @@ var init_pbrSubSurfaceConfiguration = __esm(() => {
           if (this._isTranslucencyEnabled) {
             defines.SS_ALBEDOFORTRANSLUCENCYTINT = this._useAlbedoToTintTranslucency;
           }
+        }
+        const eyeLayers = defines.SS_REFRACTION && !defines.SS_REFRACTIONMAP_3D && defines.LODBASEDMICROSFURACE ? GetMultiviewEyeLayers(this._getRefractionTexture(scene), defines.MULTIVIEW) : null;
+        const eyeLayersHighp = EyeLayersNeedHighPrecision(eyeLayers);
+        if (defines.SS_REFRACTIONMAP_EYE_LAYERS !== !!eyeLayers || defines.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP !== eyeLayersHighp) {
+          defines.SS_REFRACTIONMAP_EYE_LAYERS = !!eyeLayers;
+          defines.SS_REFRACTIONMAP_EYE_LAYERS_HIGHP = eyeLayersHighp;
+          defines.markAsUnprocessed();
         }
       }
       hardBindForSubMesh(uniformBuffer, scene, engine, subMesh) {
@@ -92827,7 +93455,9 @@ var init_pbrSubSurfaceConfiguration = __esm(() => {
             uniformBuffer.setTexture("translucencyColorSampler", this._translucencyColorTexture);
           }
           if (refractionTexture && MaterialFlags.RefractionTextureEnabled) {
-            if (lodBasedMicrosurface) {
+            if ((defines.MULTIVIEW || defines.SS_REFRACTIONMAP_EYE_LAYERS) && EffectHasDefine(subMesh.effect, "SS_REFRACTIONMAP_EYE_LAYERS")) {
+              uniformBuffer.setTexture("refractionSampler", refractionTexture._eyeLayersTexture);
+            } else if (lodBasedMicrosurface) {
               uniformBuffer.setTexture("refractionSampler", refractionTexture);
             } else {
               uniformBuffer.setTexture("refractionSampler", refractionTexture._lodTextureMid || refractionTexture);
@@ -93356,6 +93986,9 @@ attribute vec4 color;
 #include<samplerVertexDeclaration>(_DEFINENAME_,SS_TRANSLUCENCYCOLOR_TEXTURE,_VARYINGNAME_,TranslucencyColor)
 #endif
 varying vec3 vPositionW;
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+varying float vEyeLayer;
+#endif
 #if DEBUGMODE>0
 varying vec4 vClipSpacePosition;
 #endif
@@ -93444,6 +94077,9 @@ vEnvironmentIrradiance=computeEnvironmentIrradiance(reflectionVector);
 #endif
 #endif
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+vEyeLayer=float(gl_ViewID_OVR);
+#endif
 #ifdef MULTIVIEW
 if (gl_ViewID_OVR==0u) {gl_Position=viewProjection*worldPos;} else {gl_Position=viewProjectionR*worldPos;}
 #else
@@ -93746,6 +94382,9 @@ var init_pbrFragmentDeclaration = __esm(() => {
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/pbrFragmentExtraDeclaration.js
 var name317 = "pbrFragmentExtraDeclaration", shader317 = `varying vec3 vPositionW;
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+varying float vEyeLayer;vec3 eyeLayerProjectionCoords(vec3 positionW) {vec4 clip=(vEyeLayer<0.5 ? viewProjection : viewProjectionR)*vec4(positionW,1.0);return vec3(0.5*(clip.x+clip.w),0.5*(clip.w-clip.y),clip.w);}
+#endif
 #if DEBUGMODE>0
 varying vec4 vClipSpacePosition;
 #endif
@@ -93892,6 +94531,16 @@ uniform samplerCube refractionSampler;
 #else
 uniform samplerCube refractionSamplerLow;uniform samplerCube refractionSamplerHigh;
 #endif
+#elif defined(MULTIVIEW) && defined(SS_REFRACTIONMAP_EYE_LAYERS)
+#ifdef SS_REFRACTIONMAP_EYE_LAYERS_HIGHP
+#define refractionSampler2D highp sampler2DArray
+#else
+#define refractionSampler2D mediump sampler2DArray
+#endif
+#define sampleRefraction(s,c) texture(s,vec3(c,vEyeLayer))
+#define sampleRefractionLod(s,c,l) textureLod(s,vec3(c,vEyeLayer),l)
+#define refractionProjectionCoords(p,view,refractionMatrix) eyeLayerProjectionCoords(p)
+uniform refractionSampler2D refractionSampler;
 #else
 #define sampleRefraction(s,c) texture2D(s,c)
 uniform sampler2D refractionSampler;
@@ -95546,7 +96195,11 @@ var init_pbrBlockIridescence = __esm(() => {
 });
 
 // ../../node_modules/@babylonjs/core/Shaders/ShadersInclude/pbrBlockSubSurface.js
-var name338 = "pbrBlockSubSurface", shader338 = `struct subSurfaceOutParams
+var name338 = "pbrBlockSubSurface", shader338 = `#if defined(SS_REFRACTION) && (!defined(MULTIVIEW) || !defined(SS_REFRACTIONMAP_EYE_LAYERS))
+#define refractionSampler2D sampler2D
+#define refractionProjectionCoords(p,view,refractionMatrix) vec3(refractionMatrix*(view*vec4(p,1.0)))
+#endif
+struct subSurfaceOutParams
 {vec3 specularEnvironmentReflectance;
 #ifdef SS_REFRACTION
 vec3 finalRefraction;vec3 surfaceAlbedo;
@@ -95593,7 +96246,7 @@ in float ior
 ,in samplerCube refractionSamplerHigh
 #endif
 #else
-,in sampler2D refractionSampler
+,in refractionSampler2D refractionSampler
 #ifndef LODBASEDMICROSFURACE
 ,in sampler2D refractionSamplerLow
 ,in sampler2D refractionSamplerHigh
@@ -95625,9 +96278,9 @@ refractionVector=parallaxCorrectNormal(vPositionW,refractionVector,refractionSiz
 refractionVector.y=refractionVector.y*vRefractionInfos.w;vec3 refractionCoords=refractionVector;refractionCoords=vec3(refractionMatrix*vec4(refractionCoords,0));
 #else
 #ifdef SS_USE_THICKNESS_AS_DEPTH
-vec3 vRefractionUVW=vec3(refractionMatrix*(view*vec4(vPositionW+refractionVector*thickness,1.0)));
+vec3 vRefractionUVW=refractionProjectionCoords(vPositionW+refractionVector*thickness,view,refractionMatrix);
 #else
-vec3 vRefractionUVW=vec3(refractionMatrix*(view*vec4(vPositionW+refractionVector*vRefractionInfos.z,1.0)));
+vec3 vRefractionUVW=refractionProjectionCoords(vPositionW+refractionVector*vRefractionInfos.z,view,refractionMatrix);
 #endif
 vec2 refractionCoords=vRefractionUVW.xy/vRefractionUVW.z;refractionCoords.y=1.0-refractionCoords.y;
 #endif
@@ -95731,7 +96384,7 @@ in vec3 vSubSurfaceIntensity
 ,in samplerCube refractionSamplerHigh
 #endif
 #else
-,in sampler2D refractionSampler
+,in refractionSampler2D refractionSampler
 #ifndef LODBASEDMICROSFURACE
 ,in sampler2D refractionSamplerLow
 ,in sampler2D refractionSamplerHigh
@@ -101984,6 +102637,13 @@ var init_pbrBaseMaterial_pure = __esm(() => {
       getAlphaTestTexture() {
         return this._albedoTexture;
       }
+      _getAlphaTestFactor() {
+        const engine = this.getScene().getEngine();
+        const usesParallax = this._useParallax && !!this._bumpTexture && MaterialFlags.BumpTextureEnabled && !this._disableBumpMap && engine.getCaps().standardDerivatives;
+        const usesTextureRepetition = this.textureRepetitionMode !== 0 && (engine.version > 1 || engine.isWebGPU);
+        const testsMaterialTimesAlbedoAlpha = !this.customShaderNameResolve && !usesParallax && !usesTextureRepetition && !this.subSurface?._linkRefractionWithTransparency && this.debugMode !== 88 && MaterialFlags.DiffuseTextureEnabled && this.getScene().texturesEnabled && !(this._opacityTexture && MaterialFlags.OpacityTextureEnabled) && !this._useAlphaFresnel && !this._useLinearAlphaFresnel;
+        return testsMaterialTimesAlbedoAlpha ? this.alpha : 1;
+      }
       _isEffectivelyUnlit(mesh) {
         return this._unlit || (this.pointsCloud || this.wireframe) && !mesh.isVerticesDataPresent(VertexBuffer.NormalKind);
       }
@@ -103305,7 +103965,7 @@ var uv2Updated: vec2f=vertexInputs.uv2;
 #include<morphTargetsVertex>[0..maxSimultaneousMorphTargets]
 #include<instancesVertex>
 #if (defined(VELOCITY) || defined(VELOCITY_LINEAR)) && !defined(BONES_VELOCITY_ENABLED)
-vCurrentPosition=scene.viewProjection*finalWorld*vec4f(positionUpdated,1.0);vPreviousPosition=uniforms.previousViewProjection*finalPreviousWorld* vec4f(positionUpdated,1.0);
+vertexOutputs.vCurrentPosition=scene.viewProjection*finalWorld*vec4f(positionUpdated,1.0);vertexOutputs.vPreviousPosition=uniforms.previousViewProjection*finalPreviousWorld*vec4f(positionUpdated,1.0);
 #endif
 #include<bonesVertex>
 #include<bakedVertexAnimation>
@@ -103388,7 +104048,7 @@ vertexOutputs.vTransmissionWeightUV=(uniforms.transmissionWeightMatrix* vec4f(uv
 #ifdef UV2
 #if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 vertexOutputs.vUV=(uniforms.diffuseMatrix* vec4f(uv2Updated,1.0,0.0)).xy;
-#else
+#elif !defined(UV1) || !defined(ALPHATEST_UV1)
 vertexOutputs.vUV=uv2Updated;
 #endif
 #ifdef BUMP_UV2
@@ -104395,7 +105055,7 @@ vTransmissionWeightUV=vec2(transmissionWeightMatrix*vec4(uvUpdated,1.0,0.0));
 #ifdef UV2
 #if defined(ALPHATEST) && defined(ALPHATEST_UV2)
 vUV=vec2(diffuseMatrix*vec4(uv2Updated,1.0,0.0));
-#else
+#elif !defined(UV1) || !defined(ALPHATEST_UV1)
 vUV=uv2Updated;
 #endif
 #ifdef BUMP_UV2
@@ -105588,6 +106248,7 @@ class GeometryBufferRenderer {
     const defines = [];
     const attribs = [VertexBuffer.PositionKind];
     const mesh = subMesh.getMesh();
+    const useBakedVertexAnimation = mesh.bakedVertexAnimationManager?.isEnabled;
     const hasNormals = mesh.isVerticesDataPresent(VertexBuffer.NormalKind);
     if (hasNormals) {
       defines.push("#define HAS_NORMAL_ATTRIBUTE");
@@ -105791,19 +106452,17 @@ class GeometryBufferRenderer {
       defines.push("#define POSITION");
       defines.push("#define POSITION_INDEX " + this._positionIndex);
     }
+    const useBonesVelocity = (this._enableVelocity || this._enableVelocityLinear) && !useBakedVertexAnimation && this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1;
     if (this._enableVelocity) {
       defines.push("#define VELOCITY");
       defines.push("#define VELOCITY_INDEX " + this._velocityIndex);
-      if (this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1) {
-        defines.push("#define BONES_VELOCITY_ENABLED");
-      }
     }
     if (this._enableVelocityLinear) {
       defines.push("#define VELOCITY_LINEAR");
       defines.push("#define VELOCITY_LINEAR_INDEX " + this._velocityLinearIndex);
-      if (this.excludedSkinnedMeshesFromVelocity.indexOf(mesh) === -1) {
-        defines.push("#define BONES_VELOCITY_ENABLED");
-      }
+    }
+    if (useBonesVelocity) {
+      defines.push("#define BONES_VELOCITY_ENABLED");
     }
     if (this._enableReflectivity) {
       defines.push("#define REFLECTIVITY");
@@ -105886,6 +106545,12 @@ class GeometryBufferRenderer {
       PushAttributesForInstances(attribs, this._enableVelocity || this._enableVelocityLinear);
       if (subMesh.getRenderingMesh().hasThinInstances) {
         defines.push("#define THIN_INSTANCES");
+      }
+    }
+    if (useBakedVertexAnimation) {
+      defines.push("#define BAKED_VERTEX_ANIMATION_TEXTURE");
+      if (useInstances) {
+        attribs.push("bakedVertexAnimationSettingsInstanced");
       }
     }
     if (this._linkedWithPrePass) {
@@ -106304,7 +106969,10 @@ class GeometryBufferRenderer {
           }
         }
         BindClipPlane(effect, material, this._scene);
-        if (renderingMesh.useBones && renderingMesh.computeBonesUsingShaders && renderingMesh.skeleton) {
+        const bakedVertexAnimationManager = subMesh.getMesh().bakedVertexAnimationManager;
+        if (bakedVertexAnimationManager?.isEnabled) {
+          bakedVertexAnimationManager.bind(effect, hardwareInstancedRendering);
+        } else if (renderingMesh.useBones && renderingMesh.computeBonesUsingShaders && renderingMesh.skeleton) {
           const skeleton = renderingMesh.skeleton;
           if (skeleton.isUsingTextureForMatrices && effect.getUniformIndex("boneTextureInfo") > -1) {
             const boneTexture = skeleton.getTransformMatrixTexture(renderingMesh);
@@ -106455,6 +107123,7 @@ var init_geometryBufferRenderer_pure = __esm(() => {
     "albedoSampler",
     "morphTargets",
     "boneSampler",
+    "bakedVertexAnimationTexture",
     "transmissionWeightSampler",
     "subsurfaceWeightSampler",
     "iblShadowSampler"
@@ -106494,6 +107163,9 @@ var init_geometryBufferRenderer_pure = __esm(() => {
     "morphTargetTextureInfo",
     "morphTargetTextureIndices",
     "boneTextureInfo",
+    "bakedVertexAnimationSettings",
+    "bakedVertexAnimationTextureSizeInverted",
+    "bakedVertexAnimationTime",
     "objectId",
     "meshBlendTag"
   ];
@@ -106773,6 +107445,9 @@ attribute vec4 color;
 #include<samplerVertexDeclaration>(_DEFINENAME_,DECAL,_VARYINGNAME_,Decal)
 #include<samplerVertexDeclaration>(_DEFINENAME_,DETAIL,_VARYINGNAME_,Detail)
 varying vec3 vPositionW;
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+varying float vEyeLayer;
+#endif
 #if DEBUGMODE>0
 varying vec4 vClipSpacePosition;
 #endif
@@ -106862,6 +107537,9 @@ vEnvironmentIrradiance=computeEnvironmentIrradiance(reflectionVector);
 #endif
 #endif
 #define CUSTOM_VERTEX_UPDATE_WORLDPOS
+#if defined(MULTIVIEW) && (defined(REFRACTED_BACKGROUND_EYE_LAYERS) || defined(SS_REFRACTIONMAP_EYE_LAYERS))
+vEyeLayer=float(gl_ViewID_OVR);
+#endif
 #ifdef MULTIVIEW
 if (gl_ViewID_OVR==0u) {gl_Position=viewProjection*worldPos;} else {gl_Position=viewProjectionR*worldPos;}
 #else
@@ -107192,7 +107870,19 @@ uniform sampler2D environmentBrdfSampler;
 uniform sampler2D environmentFuzzBrdfSampler;
 #endif
 #ifdef REFRACTED_BACKGROUND
+#if defined(MULTIVIEW) && defined(REFRACTED_BACKGROUND_EYE_LAYERS)
+#ifdef REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP
+uniform highp sampler2DArray backgroundRefractionSampler;
+#else
+uniform mediump sampler2DArray backgroundRefractionSampler;
+#endif
+#define sampleBackgroundRefraction(c,l) textureLod(backgroundRefractionSampler,vec3(c,vEyeLayer),l)
+#define backgroundRefractionUVW(p) eyeLayerProjectionCoords(p)
+#else
 uniform sampler2D backgroundRefractionSampler;
+#define sampleBackgroundRefraction(c,l) texture2DLodEXT(backgroundRefractionSampler,c,l)
+#define backgroundRefractionUVW(p) vec3(backgroundRefractionMatrix*(view*vec4(p,1.0)))
+#endif
 #endif
 #ifdef USE_IRRADIANCE_TEXTURE_FOR_SCATTERING
 uniform sampler2D sceneIrradianceSampler;uniform sampler2D sceneDepthSampler;
@@ -107565,10 +108255,7 @@ base_color=vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
 base_color*=vColor.rgb;
 #endif
-#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
-alpha*=vColor.a;
-#endif
-base_color*=vec3(vBaseWeight);alpha=vBaseColor.a;base_metalness=vReflectanceInfo.x;base_diffuse_roughness=vBaseDiffuseRoughness;specular_roughness=vReflectanceInfo.y;specular_color=vSpecularColor.rgb;specular_weight=vReflectanceInfo.a;specular_ior=vReflectanceInfo.z;specular_roughness_anisotropy=vSpecularAnisotropy.b;geometry_tangent=vSpecularAnisotropy.rg;geometry_thickness=vGeometryThickness;
+base_color*=vec3(vBaseWeight);alpha*=vBaseColor.a;base_metalness=vReflectanceInfo.x;base_diffuse_roughness=vBaseDiffuseRoughness;specular_roughness=vReflectanceInfo.y;specular_color=vSpecularColor.rgb;specular_weight=vReflectanceInfo.a;specular_ior=vReflectanceInfo.z;specular_roughness_anisotropy=vSpecularAnisotropy.b;geometry_tangent=vSpecularAnisotropy.rg;geometry_thickness=vGeometryThickness;
 #ifdef BASE_COLOR
 #ifdef BASE_COLOR_GAMMA
 base_color*=toLinearSpace(baseColorFromTexture.rgb);
@@ -107580,10 +108267,10 @@ base_color*=vBaseColorInfos.y;
 #ifdef BASE_WEIGHT
 base_color*=baseWeightFromTexture.r;
 #endif
-#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
-alpha*=baseColorFromTexture.a;
-#elif defined(GEOMETRY_OPACITY)
+#ifdef GEOMETRY_OPACITY
 alpha*=opacityFromTexture.r;alpha*=vGeometryOpacityInfos.y;
+#elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
+alpha*=baseColorFromTexture.a;
 #endif
 #ifdef GEOMETRY_THICKNESS
 #ifdef GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL
@@ -107602,6 +108289,14 @@ discard;
 alpha=1.0;
 #endif
 #endif
+#if defined(ALPHABLEND) && defined(TRANSPARENCY_MODE_BLENDS)
+#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
+alpha*=baseColorFromTexture.a;
+#endif
+#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+alpha*=vColor.a;
+#endif
+#endif
 #ifdef BASE_METALNESS
 #ifdef BASE_METALNESS_FROM_METALNESS_TEXTURE_BLUE
 base_metalness*=metallicFromTexture.b;
@@ -107618,11 +108313,11 @@ specular_color*=toLinearSpace(specularColorFromTexture.rgb);
 #else
 specular_color*=specularColorFromTexture.rgb;
 #endif
-#ifdef SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE
+#endif
+#if defined(SPECULAR_COLOR) && defined(SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE)
 specular_weight*=specularColorFromTexture.a;
 #elif defined(SPECULAR_WEIGHT)
 specular_weight*=specularWeightFromTexture;
-#endif
 #endif
 #if defined(SPECULAR_ROUGHNESS) || (defined(SPECULAR_ROUGHNESS_FROM_METALNESS_TEXTURE_GREEN) && defined(BASE_METALNESS))
 specular_roughness*=roughnessFromTexture;
@@ -107799,25 +108494,25 @@ var name430 = "openpbrBackgroundTransmission", shader430 = `vec4 slab_translucen
 #if defined(DISPERSION) && !defined(GEOMETRY_THIN_WALLED)
 {
 #ifdef REFRACTION_HIGH_QUALITY_BLUR
-{vec3 dispResult=vec3(0.0);vec3 dispWeight=vec3(0.0);vec2 noiseOffset=noise.xy*(refractionLOD>0.0 ? lodTexelSize : 0.0);for (int k=0; k<6; k++) {float t=(float(k)+noise.y)/6.0;float t_rg=clamp(t*2.0,0.0,1.0);float t_gb=clamp((t-0.5)*2.0,0.0,1.0);vec3 refVec=mix(mix(refractedViewVectors[0],refractedViewVectors[1],t_rg),refractedViewVectors[2],t_gb);vec3 uvw=vec3(backgroundRefractionMatrix*(view*vec4(vPositionW+refVec*geometry_thickness,1.0)));vec2 coords=uvw.xy/uvw.z;coords.y=1.0-coords.y;vec4 s=texture2DLodEXT(backgroundRefractionSampler,coords+noiseOffset,refractionLOD);float rw=max(0.0,1.0-2.0*t);float gw=max(0.0,1.0-abs(2.0*t-1.0));float bw=max(0.0,2.0*t-1.0);vec3 w=vec3(rw,gw,bw);dispResult+=s.rgb*w;dispWeight+=w;}
+{vec3 dispResult=vec3(0.0);vec3 dispWeight=vec3(0.0);vec2 noiseOffset=noise.xy*(refractionLOD>0.0 ? lodTexelSize : 0.0);for (int k=0; k<6; k++) {float t=(float(k)+noise.y)/6.0;float t_rg=clamp(t*2.0,0.0,1.0);float t_gb=clamp((t-0.5)*2.0,0.0,1.0);vec3 refVec=mix(mix(refractedViewVectors[0],refractedViewVectors[1],t_rg),refractedViewVectors[2],t_gb);vec3 uvw=backgroundRefractionUVW(vPositionW+refVec*geometry_thickness);vec2 coords=uvw.xy/uvw.z;coords.y=1.0-coords.y;vec4 s=sampleBackgroundRefraction(coords+noiseOffset,refractionLOD);float rw=max(0.0,1.0-2.0*t);float gw=max(0.0,1.0-abs(2.0*t-1.0));float bw=max(0.0,2.0*t-1.0);vec3 w=vec3(rw,gw,bw);dispResult+=s.rgb*w;dispWeight+=w;}
 slab_translucent_background=vec4(dispResult/max(dispWeight,vec3(1e-6)),1.0);}
 #else
-for (int i=0; i<3; i++) {vec3 refractedViewVector=refractedViewVectors[i];vec3 uvw=vec3(backgroundRefractionMatrix*(view*vec4(vPositionW+refractedViewVector*geometry_thickness,1.0)));vec2 coords=uvw.xy/uvw.z;coords.y=1.0-coords.y;if (refractionLOD>0.0) {vec2 noiseOffset=noise.xy*lodTexelSize;slab_translucent_background[i]=texture2DLodEXT(backgroundRefractionSampler,coords+noiseOffset,refractionLOD)[i];} else {slab_translucent_background[i]=texture2DLodEXT(backgroundRefractionSampler,coords,0.0)[i];}}
+for (int i=0; i<3; i++) {vec3 refractedViewVector=refractedViewVectors[i];vec3 uvw=backgroundRefractionUVW(vPositionW+refractedViewVector*geometry_thickness);vec2 coords=uvw.xy/uvw.z;coords.y=1.0-coords.y;if (refractionLOD>0.0) {vec2 noiseOffset=noise.xy*lodTexelSize;slab_translucent_background[i]=sampleBackgroundRefraction(coords+noiseOffset,refractionLOD)[i];} else {slab_translucent_background[i]=sampleBackgroundRefraction(coords,0.0)[i];}}
 #endif
 }
 #else
-{vec3 refractionUVW=vec3(backgroundRefractionMatrix*(view*vec4(vPositionW+refractedViewVector*geometry_thickness,1.0)));vec2 refractionCoords=refractionUVW.xy/refractionUVW.z;refractionCoords.y=1.0-refractionCoords.y;if (refractionLOD>0.0) {
+{vec3 refractionUVW=backgroundRefractionUVW(vPositionW+refractedViewVector*geometry_thickness);vec2 refractionCoords=refractionUVW.xy/refractionUVW.z;refractionCoords.y=1.0-refractionCoords.y;if (refractionLOD>0.0) {
 #ifdef REFRACTION_HIGH_QUALITY_BLUR
 float cosA=cos(noise.x*PI);float sinA=sin(noise.x*PI);vec2 u=vec2( cosA,sinA)*(0.5*lodTexelSize);vec2 v=vec2(-sinA,cosA)*(0.5*lodTexelSize);slab_translucent_background=0.25*(
-texture2DLodEXT(backgroundRefractionSampler,refractionCoords+u+v,refractionLOD) +
-texture2DLodEXT(backgroundRefractionSampler,refractionCoords-u+v,refractionLOD) +
-texture2DLodEXT(backgroundRefractionSampler,refractionCoords+u-v,refractionLOD) +
-texture2DLodEXT(backgroundRefractionSampler,refractionCoords-u-v,refractionLOD)
+sampleBackgroundRefraction(refractionCoords+u+v,refractionLOD) +
+sampleBackgroundRefraction(refractionCoords-u+v,refractionLOD) +
+sampleBackgroundRefraction(refractionCoords+u-v,refractionLOD) +
+sampleBackgroundRefraction(refractionCoords-u-v,refractionLOD)
 );
 #else
-vec2 noiseOffset=noise.xy*lodTexelSize;slab_translucent_background=texture2DLodEXT(backgroundRefractionSampler,refractionCoords+noiseOffset,refractionLOD);
+vec2 noiseOffset=noise.xy*lodTexelSize;slab_translucent_background=sampleBackgroundRefraction(refractionCoords+noiseOffset,refractionLOD);
 #endif
-} else {slab_translucent_background=texture2DLodEXT(backgroundRefractionSampler,refractionCoords,0.0);}}
+} else {slab_translucent_background=sampleBackgroundRefraction(refractionCoords,0.0);}}
 #endif
 }
 #endif
@@ -109575,10 +110270,7 @@ base_color=uniforms.vBaseColor.rgb;
 #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
 base_color*=fragmentInputs.vColor.rgb;
 #endif
-#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
-alpha*=fragmentInputs.vColor.a;
-#endif
-base_color*=vec3(uniforms.vBaseWeight);alpha=uniforms.vBaseColor.a;base_metalness=uniforms.vReflectanceInfo.x;base_diffuse_roughness=uniforms.vBaseDiffuseRoughness;specular_roughness=uniforms.vReflectanceInfo.y;specular_color=uniforms.vSpecularColor.rgb;specular_weight=uniforms.vReflectanceInfo.a;specular_ior=uniforms.vReflectanceInfo.z;specular_roughness_anisotropy=uniforms.vSpecularAnisotropy.b;geometry_tangent=uniforms.vSpecularAnisotropy.rg;geometry_thickness=uniforms.vGeometryThickness;
+base_color*=vec3(uniforms.vBaseWeight);alpha*=uniforms.vBaseColor.a;base_metalness=uniforms.vReflectanceInfo.x;base_diffuse_roughness=uniforms.vBaseDiffuseRoughness;specular_roughness=uniforms.vReflectanceInfo.y;specular_color=uniforms.vSpecularColor.rgb;specular_weight=uniforms.vReflectanceInfo.a;specular_ior=uniforms.vReflectanceInfo.z;specular_roughness_anisotropy=uniforms.vSpecularAnisotropy.b;geometry_tangent=uniforms.vSpecularAnisotropy.rg;geometry_thickness=uniforms.vGeometryThickness;
 #ifdef BASE_COLOR
 #ifdef BASE_COLOR_GAMMA
 base_color*=toLinearSpaceVec3(baseColorFromTexture.rgb);
@@ -109590,10 +110282,10 @@ base_color*=uniforms.vBaseColorInfos.y;
 #ifdef BASE_WEIGHT
 base_color*=baseWeightFromTexture.r;
 #endif
-#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
-alpha*=baseColorFromTexture.a;
-#elif defined(GEOMETRY_OPACITY)
+#ifdef GEOMETRY_OPACITY
 alpha*=opacityFromTexture.r;alpha*=uniforms.vGeometryOpacityInfos.y;
+#elif defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE)
+alpha*=baseColorFromTexture.a;
 #endif
 #ifdef GEOMETRY_THICKNESS
 #ifdef GEOMETRY_THICKNESS_FROM_GREEN_CHANNEL
@@ -109609,6 +110301,14 @@ if (alpha<ALPHATESTVALUE) {discard;}
 #endif
 #ifndef ALPHABLEND
 alpha=1.0;
+#endif
+#endif
+#if defined(ALPHABLEND) && defined(TRANSPARENCY_MODE_BLENDS)
+#if defined(BASE_COLOR) && defined(ALPHA_FROM_BASE_COLOR_TEXTURE) && defined(GEOMETRY_OPACITY)
+alpha*=baseColorFromTexture.a;
+#endif
+#if defined(VERTEXALPHA) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+alpha*=fragmentInputs.vColor.a;
 #endif
 #endif
 #ifdef BASE_METALNESS
@@ -109627,11 +110327,11 @@ specular_color*=toLinearSpaceVec3(specularColorFromTexture.rgb);
 #else
 specular_color*=specularColorFromTexture.rgb;
 #endif
-#ifdef SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE
+#endif
+#if defined(SPECULAR_COLOR) && defined(SPECULAR_WEIGHT_FROM_SPECULAR_COLOR_TEXTURE)
 specular_weight*=specularColorFromTexture.a;
 #elif defined(SPECULAR_WEIGHT)
 specular_weight*=specularWeightFromTexture;
-#endif
 #endif
 #if defined(SPECULAR_ROUGHNESS) || (defined(SPECULAR_ROUGHNESS_FROM_METALNESS_TEXTURE_GREEN) && defined(BASE_METALNESS))
 specular_roughness*=roughnessFromTexture;
@@ -110998,6 +111698,7 @@ var init_openpbrMaterial_pure = __esm(() => {
       this.DEPTHPREPASS = false;
       this.ALPHABLEND = false;
       this.ALPHA_FROM_BASE_COLOR_TEXTURE = false;
+      this.TRANSPARENCY_MODE_BLENDS = false;
       this.ALPHATESTVALUE = "0.5";
       this.PREMULTIPLYALPHA = false;
       this.REFLECTIVITY_GAMMA = false;
@@ -111046,6 +111747,8 @@ var init_openpbrMaterial_pure = __esm(() => {
       this.SUBSURFACE_SLAB = false;
       this.GEOMETRY_THIN_WALLED = false;
       this.REFRACTED_BACKGROUND = false;
+      this.REFRACTED_BACKGROUND_EYE_LAYERS = false;
+      this.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = false;
       this.REFRACTED_LIGHTS = false;
       this.REFRACTED_ENVIRONMENT = false;
       this.REFRACTED_ENVIRONMENT_OPPOSITEZ = false;
@@ -111089,6 +111792,7 @@ var init_openpbrMaterial_pure = __esm(() => {
       this.POINTSIZE = false;
       this.FOG = false;
       this.LOGARITHMICDEPTH = false;
+      this.MULTIVIEW = false;
       this.CAMERA_ORTHOGRAPHIC = false;
       this.CAMERA_PERSPECTIVE = false;
       this.AREALIGHTSUPPORTED = true;
@@ -112116,6 +112820,11 @@ var init_openpbrMaterial_pure = __esm(() => {
       set applyDecalMapAfterDetailMap(value) {
         __classPrivateFieldSet(this, _OpenPBRMaterial_applyDecalMapAfterDetailMap_accessor_storage, value, "f");
       }
+      _onSpecularWeightTextureChanged() {
+        this._useSpecularWeightFromAlpha = false;
+        this._useSpecularWeightFromSpecularColorTexture = false;
+        this._markAllSubMeshesAsTexturesDirty();
+      }
       get backgroundRefractionTexture() {
         return this._backgroundRefractionTexture;
       }
@@ -112568,7 +113277,7 @@ var init_openpbrMaterial_pure = __esm(() => {
         this._markAllSubMeshesAsTexturesAndMiscDirty();
       }
       _shouldUseAlphaFromBaseColorTexture() {
-        return this._hasAlphaChannel() && this._transparencyMode !== Material.MATERIAL_OPAQUE && !this.geometryOpacityTexture;
+        return this.baseColorTexture != null && this.baseColorTexture.hasAlpha && this._useAlphaFromBaseColorTexture && this._transparencyMode !== Material.MATERIAL_OPAQUE;
       }
       _hasAlphaChannel() {
         return this.baseColorTexture != null && this.baseColorTexture.hasAlpha && this._useAlphaFromBaseColorTexture || this.geometryOpacityTexture != null;
@@ -112901,7 +113610,7 @@ var init_openpbrMaterial_pure = __esm(() => {
               ubo.setTexture("environmentFuzzBrdfSampler", this._environmentFuzzBRDFTexture);
             }
             if (defines.REFRACTED_BACKGROUND) {
-              ubo.setTexture("backgroundRefractionSampler", this._backgroundRefractionTexture);
+              ubo.setTexture("backgroundRefractionSampler", (defines.MULTIVIEW || defines.REFRACTED_BACKGROUND_EYE_LAYERS) && EffectHasDefine(effect, "REFRACTED_BACKGROUND_EYE_LAYERS") ? this._backgroundRefractionTexture._eyeLayersTexture : this._backgroundRefractionTexture);
               ubo.updateMatrix("backgroundRefractionMatrix", this._backgroundRefractionTexture.getReflectionTextureMatrix());
               TmpVectors.Vector3[1].set(Math.log2(this._backgroundRefractionTexture.getSize().width), 0, 0);
               ubo.updateVector3("vBackgroundRefractionInfos", TmpVectors.Vector3[1]);
@@ -112984,7 +113693,7 @@ var init_openpbrMaterial_pure = __esm(() => {
             return true;
           }
         }
-        if (this._radianceTexture === texture) {
+        if (this._radianceTexture === texture || this._backgroundRefractionTexture === texture) {
           return true;
         }
         return false;
@@ -113334,6 +114043,7 @@ var init_openpbrMaterial_pure = __esm(() => {
           defines.ALPHATESTVALUE = `${this._alphaCutOff}${this._alphaCutOff % 1 === 0 ? "." : ""}`;
           defines.PREMULTIPLYALPHA = this.alphaMode === 7 || this.alphaMode === 8;
           defines.ALPHABLEND = this.needAlphaBlendingForMesh(mesh);
+          defines.TRANSPARENCY_MODE_BLENDS = this._transparencyMode == null || this._transparencyModeIsBlend;
         }
         if (defines._areTexturesDirty) {
           defines.TEXTURE_REPETITION_MODE = engine.version > 1 || engine.isWebGPU ? this.textureRepetitionMode : 0;
@@ -113409,10 +114119,17 @@ var init_openpbrMaterial_pure = __esm(() => {
           defines.DEBUGMODE = this._debugMode;
         }
         PrepareDefinesForFrameBoundValues(scene, engine, this, defines, useInstances ? true : false, useClipPlane, useThinInstances);
+        const backgroundEyeLayers = defines.REFRACTED_BACKGROUND ? GetMultiviewEyeLayers(this._backgroundRefractionTexture, defines.MULTIVIEW) : null;
+        const backgroundEyeLayersHighp = EyeLayersNeedHighPrecision(backgroundEyeLayers);
+        if (defines.REFRACTED_BACKGROUND_EYE_LAYERS !== !!backgroundEyeLayers || defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP !== backgroundEyeLayersHighp) {
+          defines.REFRACTED_BACKGROUND_EYE_LAYERS = !!backgroundEyeLayers;
+          defines.REFRACTED_BACKGROUND_EYE_LAYERS_HIGHP = backgroundEyeLayersHighp;
+          defines.markAsUnprocessed();
+        }
         this._eventInfo.defines = defines;
         this._eventInfo.mesh = mesh;
         this._callbackPluginEventPrepareDefinesBeforeAttributes(this._eventInfo);
-        PrepareDefinesForAttributes(mesh, defines, true, true, true, this._transparencyMode !== Material.MATERIAL_OPAQUE);
+        PrepareDefinesForAttributes(mesh, defines, true, true, true, true);
         this._callbackPluginEventPrepareDefines(this._eventInfo);
       }
     }, _OpenPBRMaterial_baseWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_baseWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_baseColor_accessor_storage = new WeakMap, _OpenPBRMaterial_baseColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_baseDiffuseRoughness_accessor_storage = new WeakMap, _OpenPBRMaterial_baseDiffuseRoughnessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_baseMetalness_accessor_storage = new WeakMap, _OpenPBRMaterial_baseMetalnessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_specularWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_specularWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_specularColor_accessor_storage = new WeakMap, _OpenPBRMaterial_specularColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_specularRoughness_accessor_storage = new WeakMap, _OpenPBRMaterial_specularRoughnessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_specularRoughnessAnisotropy_accessor_storage = new WeakMap, _OpenPBRMaterial_specularRoughnessAnisotropyTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_specularIor_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionColor_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionDepth_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionDepthTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionScatter_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionScatterTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionScatterAnisotropy_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionDispersionScale_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionDispersionScaleTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_transmissionDispersionAbbeNumber_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceColor_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceRadius_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceRadiusScale_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceRadiusScaleTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_subsurfaceScatterAnisotropy_accessor_storage = new WeakMap, _OpenPBRMaterial_coatWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_coatWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_coatColor_accessor_storage = new WeakMap, _OpenPBRMaterial_coatColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_coatRoughness_accessor_storage = new WeakMap, _OpenPBRMaterial_coatRoughnessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_coatRoughnessAnisotropy_accessor_storage = new WeakMap, _OpenPBRMaterial_coatRoughnessAnisotropyTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_coatIor_accessor_storage = new WeakMap, _OpenPBRMaterial_coatDarkening_accessor_storage = new WeakMap, _OpenPBRMaterial_coatDarkeningTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_fuzzWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_fuzzWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_fuzzColor_accessor_storage = new WeakMap, _OpenPBRMaterial_fuzzColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_fuzzRoughness_accessor_storage = new WeakMap, _OpenPBRMaterial_fuzzRoughnessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryThinWalled_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryNormalTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryTangent_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryTangentTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryCoatNormalTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryCoatTangent_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryCoatTangentTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryOpacity_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryOpacityTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryThickness_accessor_storage = new WeakMap, _OpenPBRMaterial_geometryThicknessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_emissionLuminance_accessor_storage = new WeakMap, _OpenPBRMaterial_emissionColor_accessor_storage = new WeakMap, _OpenPBRMaterial_emissionColorTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_thinFilmWeight_accessor_storage = new WeakMap, _OpenPBRMaterial_thinFilmWeightTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_thinFilmThickness_accessor_storage = new WeakMap, _OpenPBRMaterial_thinFilmThicknessMin_accessor_storage = new WeakMap, _OpenPBRMaterial_thinFilmThicknessTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_thinFilmIor_accessor_storage = new WeakMap, _OpenPBRMaterial_ambientOcclusionTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_directIntensity_accessor_storage = new WeakMap, _OpenPBRMaterial_environmentIntensity_accessor_storage = new WeakMap, _OpenPBRMaterial_useSpecularWeightFromTextureAlpha_accessor_storage = new WeakMap, _OpenPBRMaterial_forceAlphaTest_accessor_storage = new WeakMap, _OpenPBRMaterial_alphaCutOff_accessor_storage = new WeakMap, _OpenPBRMaterial_useAmbientOcclusionFromMetallicTextureRed_accessor_storage = new WeakMap, _OpenPBRMaterial_useAmbientInGrayScale_accessor_storage = new WeakMap, _OpenPBRMaterial_useObjectSpaceNormalMap_accessor_storage = new WeakMap, _OpenPBRMaterial_useParallax_accessor_storage = new WeakMap, _OpenPBRMaterial_useParallaxOcclusion_accessor_storage = new WeakMap, _OpenPBRMaterial_parallaxScaleBias_accessor_storage = new WeakMap, _OpenPBRMaterial_disableLighting_accessor_storage = new WeakMap, _OpenPBRMaterial_forceIrradianceInFragment_accessor_storage = new WeakMap, _OpenPBRMaterial_maxSimultaneousLights_accessor_storage = new WeakMap, _OpenPBRMaterial_invertNormalMapX_accessor_storage = new WeakMap, _OpenPBRMaterial_invertNormalMapY_accessor_storage = new WeakMap, _OpenPBRMaterial_twoSidedLighting_accessor_storage = new WeakMap, _OpenPBRMaterial_useAlphaFresnel_accessor_storage = new WeakMap, _OpenPBRMaterial_useLinearAlphaFresnel_accessor_storage = new WeakMap, _OpenPBRMaterial_environmentBRDFTexture_accessor_storage = new WeakMap, _OpenPBRMaterial_forceNormalForward_accessor_storage = new WeakMap, _OpenPBRMaterial_enableSpecularAntiAliasing_accessor_storage = new WeakMap, _OpenPBRMaterial_useHorizonOcclusion_accessor_storage = new WeakMap, _OpenPBRMaterial_useRadianceOcclusion_accessor_storage = new WeakMap, _OpenPBRMaterial_unlit_accessor_storage = new WeakMap, _OpenPBRMaterial_applyDecalMapAfterDetailMap_accessor_storage = new WeakMap, _OpenPBRMaterial_debugMode_accessor_storage = new WeakMap, (() => {
@@ -113426,7 +114143,7 @@ var init_openpbrMaterial_pure = __esm(() => {
       _baseMetalness_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
       _baseMetalnessTexture_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
       _specularWeight_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
-      _specularWeightTexture_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
+      _specularWeightTexture_decorators = [addAccessorsForMaterialProperty("_onSpecularWeightTextureChanged")];
       _specularColor_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
       _specularColorTexture_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
       _specularRoughness_decorators = [addAccessorsForMaterialProperty("_markAllSubMeshesAsTexturesDirty")];
@@ -118255,7 +118972,8 @@ var name508 = "lightProxyVertexShader", shader508 = `attribute position: vec3f;f
 var lightDataTexture: texture_2d<f32>;uniform tileMaskResolution: vec3f;uniform halfTileRes: vec2f;
 #include<clusteredLightingFunctions>
 @vertex
-fn main(input: VertexInputs)->FragmentInputs {let light=getClusteredLight(lightDataTexture,vertexInputs.instanceIndex);let range=light.vLightFalloff.x;let viewPosition=scene.view*vec4f(light.vLightData.xyz,1);let viewPositionSq=viewPosition*viewPosition;let distSq=viewPositionSq.xy+viewPositionSq.z;let sinSq=(range*range)/distSq;let cosSq=max(1.0-sinSq,vec2f(0.01));let sinCos=vertexInputs.position.xy*sqrt(sinSq*cosSq);
+fn main(input: VertexInputs)->FragmentInputs {let light=getClusteredLight(lightDataTexture,vertexInputs.instanceIndex);let range=light.vLightFalloff.x;if (range<0.0) {vertexOutputs.position=vec4f(0,0,0,1);vertexOutputs.vMask=0u;return vertexOutputs;}
+let viewPosition=scene.view*vec4f(light.vLightData.xyz,1);let viewPositionSq=viewPosition*viewPosition;let distSq=viewPositionSq.xy+viewPositionSq.z;let sinSq=(range*range)/distSq;let cosSq=max(1.0-sinSq,vec2f(0.01));let sinCos=vertexInputs.position.xy*sqrt(sinSq*cosSq);
 #ifdef RIGHT_HANDED
 let rotatedX=mat2x2f(cosSq.x,sinCos.x,-sinCos.x,cosSq.x)*viewPosition.xz;let rotatedY=mat2x2f(cosSq.y,sinCos.y,-sinCos.y,cosSq.y)*viewPosition.yz;
 #else
@@ -118304,7 +119022,8 @@ var name510 = "lightProxyVertexShader", shader510 = `attribute vec3 position;fla
 #include<__decl__sceneVertex>
 uniform sampler2D lightDataTexture;uniform vec3 tileMaskResolution;
 #include<clusteredLightingFunctions>
-void main(void) {ClusteredLight light=getClusteredLight(lightDataTexture,gl_InstanceID);float range=light.vLightFalloff.x;vec4 viewPosition=view*vec4(light.vLightData.xyz,1);vec4 viewPositionSq=viewPosition*viewPosition;vec2 distSq=viewPositionSq.xy+viewPositionSq.z;vec2 sinSq=(range*range)/distSq;vec2 cosSq=max(1.0-sinSq,0.01);vec2 sinCos=position.xy*sqrt(sinSq*cosSq);
+void main(void) {ClusteredLight light=getClusteredLight(lightDataTexture,gl_InstanceID);float range=light.vLightFalloff.x;if (range<0.0) {gl_Position=vec4(0,0,0,1);vMask=0u;return;}
+vec4 viewPosition=view*vec4(light.vLightData.xyz,1);vec4 viewPositionSq=viewPosition*viewPosition;vec2 distSq=viewPositionSq.xy+viewPositionSq.z;vec2 sinSq=(range*range)/distSq;vec2 cosSq=max(1.0-sinSq,0.01);vec2 sinCos=position.xy*sqrt(sinSq*cosSq);
 #ifdef RIGHT_HANDED
 vec2 rotatedX=mat2(cosSq.x,sinCos.x,-sinCos.x,cosSq.x)*viewPosition.xz;vec2 rotatedY=mat2(cosSq.y,sinCos.y,-sinCos.y,cosSq.y)*viewPosition.yz;
 #else
@@ -125756,7 +126475,14 @@ class OpenPBRMaterialLoadingAdapter {
       this._material._useSpecularWeightFromSpecularColorTexture = true;
       this._material._useSpecularWeightFromAlpha = true;
     } else {
+      const alreadyAssigned = this._material.specularWeightTexture === value;
       this._material.specularWeightTexture = value;
+      if (value && !this._material._useSpecularWeightFromAlpha) {
+        this._material._useSpecularWeightFromAlpha = true;
+        if (alreadyAssigned) {
+          this._material.markAsDirty(Constants.MATERIAL_TextureDirtyFlag);
+        }
+      }
     }
   }
   get specularWeightTexture() {
@@ -126365,6 +127091,7 @@ class OpenPBRMaterialLoadingAdapter {
 }
 var init_openpbrMaterialLoadingAdapter = __esm(() => {
   init_math_color();
+  init_constants();
   init_textureProcessor();
 });
 
@@ -134063,6 +134790,9 @@ class Geometry {
       return;
     }
     for (const mesh of this._meshes) {
+      if (!mesh.subMeshes) {
+        continue;
+      }
       for (const subMesh of mesh.subMeshes) {
         subMesh._invalidateVertexBuffers();
       }
@@ -136173,6 +136903,7 @@ class Mesh extends AbstractMesh {
         vertexAndArrayObjectBuffers["previousWorld3"] = instancesPreviousBuffer.createVertexBuffer("previousWorld3", 12, 4);
       }
       this._invalidateInstanceVertexArrayObject();
+      this._invalidateVertexBufferBindings();
     } else {
       if (!this._instanceDataStorage.isFrozen || this._instanceDataStorage.forceMatrixUpdates) {
         instancesBuffer.updateDirectly(instanceStorage.instancesData, 0, instancesCount);
@@ -136947,6 +137678,7 @@ Bad Bone Indices = ` + numBadBoneIndices;
     }
     this.releaseSubMeshes();
     this.subMeshes = submeshes;
+    this._invalidateVertexBufferBindings();
     return this;
   }
   bakeCurrentTransformIntoVertices(bakeIndependentlyOfChildren = true, forceUnique = false) {
@@ -137037,6 +137769,13 @@ Bad Bone Indices = ` + numBadBoneIndices;
   _disposeInstanceSpecificData() {}
   _disposeThinInstanceSpecificData() {}
   _invalidateInstanceVertexArrayObject() {}
+  _invalidateVertexBufferBindings() {
+    if (this.getEngine().isWebGPU && this.subMeshes) {
+      for (const subMesh of this.subMeshes) {
+        subMesh._invalidateVertexBuffers();
+      }
+    }
+  }
   applyDisplacementMap(url, minHeight, maxHeight, onSuccess, uvOffset, uvScale, forceUpdate = false, onError) {
     const scene = this.getScene();
     const onload = (img) => {
@@ -138932,6 +139671,7 @@ function RegisterInstancedMesh() {
       instance.instancedBuffers[kind] = null;
     }
     this._invalidateInstanceVertexArrayObject();
+    this._invalidateVertexBufferBindings();
     this._markSubMeshesAsAttributesDirty();
   };
   Mesh.prototype._processInstancedBuffers = function(visibleInstances, renderSelf) {
@@ -138948,6 +139688,7 @@ function RegisterInstancedMesh() {
       }
       perPassVertexBuffers = this._userInstancedBuffersStorage.renderPasses[currentRenderPassId];
     }
+    let bindingsChanged = false;
     for (const kind in this.instancedBuffers) {
       let size = this._userInstancedBuffersStorage.sizes[kind];
       const stride = this._userInstancedBuffersStorage.strides[kind];
@@ -138958,12 +139699,7 @@ function RegisterInstancedMesh() {
       if (this._userInstancedBuffersStorage.data[kind].length != size) {
         this._userInstancedBuffersStorage.data[kind] = new Float32Array(size);
         this._userInstancedBuffersStorage.sizes[kind] = size;
-        if (usePerPassStorage) {
-          if (perPassVertexBuffers[kind]) {
-            perPassVertexBuffers[kind].dispose();
-            perPassVertexBuffers[kind] = null;
-          }
-        } else if (this._userInstancedBuffersStorage.vertexBuffers[kind]) {
+        if (!usePerPassStorage && this._userInstancedBuffersStorage.vertexBuffers[kind]) {
           this._userInstancedBuffersStorage.vertexBuffers[kind].dispose();
           this._userInstancedBuffersStorage.vertexBuffers[kind] = null;
         }
@@ -138993,21 +139729,28 @@ function RegisterInstancedMesh() {
         }
         offset += stride;
       }
-      if (usePerPassStorage) {
-        if (!perPassVertexBuffers[kind]) {
-          perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), this._userInstancedBuffersStorage.data[kind], kind, true, false, stride, true);
-          this._invalidateInstanceVertexArrayObject();
+      if (perPassVertexBuffers) {
+        const vertexBuffer = perPassVertexBuffers[kind];
+        const buffer = vertexBuffer?.getBuffer();
+        if (!vertexBuffer || !buffer || buffer.capacity < offset * Float32Array.BYTES_PER_ELEMENT) {
+          vertexBuffer?.dispose();
+          perPassVertexBuffers[kind] = new VertexBuffer(this.getEngine(), data, kind, true, false, stride, true);
+          bindingsChanged = true;
         } else {
-          perPassVertexBuffers[kind].updateDirectly(data, 0);
+          vertexBuffer.getWrapperBuffer().updateDirectly(data, 0, offset / stride);
         }
       } else {
         if (!this._userInstancedBuffersStorage.vertexBuffers[kind]) {
           this._userInstancedBuffersStorage.vertexBuffers[kind] = new VertexBuffer(this.getEngine(), this._userInstancedBuffersStorage.data[kind], kind, true, false, stride, true);
-          this._invalidateInstanceVertexArrayObject();
+          bindingsChanged = true;
         } else {
           this._userInstancedBuffersStorage.vertexBuffers[kind].updateDirectly(data, 0);
         }
       }
+    }
+    if (bindingsChanged) {
+      this._invalidateInstanceVertexArrayObject();
+      this._invalidateVertexBufferBindings();
     }
   };
   Mesh.prototype._invalidateInstanceVertexArrayObject = function() {
@@ -141509,9 +142252,13 @@ init_webAudioStaticSound();
 init_webAudioStreamingSound();
 // ../../node_modules/@babylonjs/core/Materials/Textures/rawTexture.js
 init_texture_pure();
+init_decorators_serialization();
+var ConstructingClone = false;
 
 class RawTexture extends Texture {
   constructor(data, width, height, format, sceneOrEngine, generateMipMaps = true, invertY = false, samplingMode = 3, type = 0, creationFlags, useSRGBBuffer, waitDataToBeReady, mipLevelCount) {
+    const isClone = ConstructingClone;
+    ConstructingClone = false;
     super(null, sceneOrEngine, !generateMipMaps, invertY, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, creationFlags);
     this.format = format;
     if (!this._engine) {
@@ -141523,7 +142270,9 @@ class RawTexture extends Texture {
     if (!this._engine._caps.textureHalfFloatLinearFiltering && type === 2) {
       samplingMode = 1;
     }
-    this._texture = this._engine.createRawTexture(data, width, height, format, generateMipMaps, invertY, samplingMode, null, type, creationFlags ?? 0, useSRGBBuffer ?? false, mipLevelCount);
+    if (!isClone) {
+      this._texture = this._engine.createRawTexture(data, width, height, format, generateMipMaps, invertY, samplingMode, null, type, creationFlags ?? 0, useSRGBBuffer ?? false, mipLevelCount);
+    }
     this.wrapU = Texture.CLAMP_ADDRESSMODE;
     this.wrapV = Texture.CLAMP_ADDRESSMODE;
     this._waitingForData = !!waitDataToBeReady && !data;
@@ -141536,13 +142285,38 @@ class RawTexture extends Texture {
     this._waitingForData = false;
   }
   clone() {
-    if (!this._texture) {
+    const internalTexture = this._texture;
+    if (!internalTexture) {
       return super.clone();
     }
-    const rawTexture = new RawTexture(null, this.getSize().width, this.getSize().height, this.format, this.getScene(), this._texture.generateMipMaps, this._invertY, this.samplingMode, this._texture.type, this._texture._creationFlags, this._useSRGBBuffer);
-    rawTexture._texture = this._texture;
-    this._texture.incrementReferences();
-    return rawTexture;
+    internalTexture.incrementReferences();
+    let rawTexture = null;
+    try {
+      const clone = SerializationHelper.Clone(() => {
+        const { width, height, generateMipMaps, type, _creationFlags: creationFlags } = internalTexture;
+        const format = this.format;
+        const sceneOrEngine = this.getScene() ?? this._getEngine();
+        const invertY = this._invertY;
+        const samplingMode = this.samplingMode;
+        const useSRGBBuffer = this._useSRGBBuffer;
+        ConstructingClone = true;
+        try {
+          rawTexture = new RawTexture(null, width, height, format, sceneOrEngine, generateMipMaps, invertY, samplingMode, type, creationFlags, useSRGBBuffer);
+        } finally {
+          ConstructingClone = false;
+        }
+        return rawTexture;
+      }, this, { excludedProperties: ["irradianceTexture", "uniqueId"] });
+      clone._texture = internalTexture;
+      return clone;
+    } catch (e) {
+      try {
+        rawTexture?.dispose();
+      } finally {
+        internalTexture.dispose();
+      }
+      throw e;
+    }
   }
   isReady() {
     return super.isReady() && !this._waitingForData;
@@ -159819,6 +160593,10 @@ function RegisterEngineMultiview() {
     ubo.addUniform("projection", 16);
     ubo.addUniform("vEyePosition", 4);
     ubo.addUniform("inverseProjection", 16);
+    if (engine.isWebGPU) {
+      ubo.addUniform("previousViewProjection", 16);
+      ubo.addUniform("taaJitter", 2);
+    }
     return ubo;
   }
   const CurrentCreateSceneUniformBuffer = Scene.prototype.createSceneUniformBuffer;
@@ -159897,6 +160675,8 @@ function RegisterEngineMultiview() {
   Scene.prototype._createMultiviewUbo = function() {
     this._multiviewSceneUbo = CreateMultiviewUbo(this.getEngine(), "scene_multiview");
     this._multiviewSceneUboIsActive = true;
+    this._viewUpdateFlagR = -1;
+    this._projectionUpdateFlagR = -1;
   };
   Scene.prototype.createSceneUniformBuffer = function(name, trackUBOsInFrameOrOptions) {
     const forceMono = typeof trackUBOsInFrameOrOptions === "object" && !!trackUBOsInFrameOrOptions?.forceMono;
@@ -159931,16 +160711,20 @@ function RegisterEngineMultiview() {
     if (!this._multiviewSceneUbo) {
       this._createMultiviewUbo();
     }
+    const output = camera.outputRenderTarget;
     camera.outputRenderTarget = camera._multiviewTexture;
-    this._renderForCamera(camera);
-    camera.outputRenderTarget = null;
+    try {
+      this._renderForCamera(camera);
+    } finally {
+      camera.outputRenderTarget = output;
+    }
     for (let index = 0;index < camera._rigCameras.length; index++) {
       const engine = this.getEngine();
       this._activeCamera = camera._rigCameras[index];
       engine.setViewport(this._activeCamera.viewport);
       if (this.postProcessManager) {
         this.postProcessManager._prepareFrame();
-        this.postProcessManager._finalizeFrame(this._activeCamera.isIntermediate);
+        this.postProcessManager._finalizeFrame(this._activeCamera.isIntermediate, this._activeCamera.outputRenderTarget?.renderTarget ?? undefined);
       }
     }
   };
@@ -160801,6 +161585,13 @@ var StandardMaterial = (() => {
     }
     getAlphaTestTexture() {
       return this._diffuseTexture;
+    }
+    _getAlphaTestFactor() {
+      const engine = this.getScene().getEngine();
+      const usesParallax = this._useParallax && !!this._bumpTexture && _a.BumpTextureEnabled && engine.getCaps().standardDerivatives;
+      const usesTextureRepetition = this.textureRepetitionMode !== 0 && (engine.version > 1 || engine.isWebGPU);
+      const testsMaterialTimesDiffuseAlpha = !this.customShaderNameResolve && !usesParallax && !usesTextureRepetition && this.transparencyMode !== null && this._shouldUseAlphaFromDiffuseTexture() && _a.DiffuseTextureEnabled && this.getScene().texturesEnabled && !(this._opacityTexture && _a.OpacityTextureEnabled) && !(this._opacityFresnelParameters?.isEnabled && _a.FresnelEnabled);
+      return testsMaterialTimesDiffuseAlpha ? this.alpha : 1;
     }
     isReadyForSubMesh(mesh, subMesh, useInstances = false) {
       if (!this._uniformBufferLayoutBuilt) {
@@ -162310,7 +163101,7 @@ class WebXRLayerRenderTargetTextureProvider {
       renderTargetTexture._texture = colorTexture;
     }
     if (depthStencilTexture) {
-      renderTargetWrapper._depthStencilTexture = depthStencilTexture;
+      renderTargetWrapper.setDepthStencilTexture(depthStencilTexture);
     }
     renderTargetTexture.disableRescaling();
     this._renderTargetTextures.push(renderTargetTexture);
@@ -170917,21 +171708,24 @@ class CommandBufferEncoder {
   constructor(_engine) {
     this._engine = _engine;
     this._pending = new Array;
-    this._isCommandBufferScopeActive = false;
+    this._commandScopeOwner = null;
     this._commandStream = ThinNativeEngine._createNativeDataStream();
     this._engine.setCommandDataStream(this._commandStream);
   }
-  beginCommandScope() {
-    if (this._isCommandBufferScopeActive) {
+  beginCommandScope(owner) {
+    if (this._commandScopeOwner) {
       throw new Error("Command scope already active.");
     }
-    this._isCommandBufferScopeActive = true;
+    this._commandScopeOwner = owner;
   }
-  endCommandScope() {
-    if (!this._isCommandBufferScopeActive) {
+  endCommandScope(owner) {
+    if (!this._commandScopeOwner) {
       throw new Error("Command scope is not active.");
     }
-    this._isCommandBufferScopeActive = false;
+    if (this._commandScopeOwner !== owner) {
+      throw new Error(`Cannot end a command scope begun by ${this._commandScopeOwner}.`);
+    }
+    this._commandScopeOwner = null;
     this._submit();
   }
   startEncodingCommand(command) {
@@ -170960,7 +171754,7 @@ class CommandBufferEncoder {
     this._pending.push(commandArg);
   }
   finishEncodingCommand() {
-    if (!this._isCommandBufferScopeActive) {
+    if (!this._commandScopeOwner) {
       this._submit();
     }
   }
@@ -171266,21 +172060,27 @@ class ThinNativeEngine extends ThinEngine {
       this._wrapSceneRenderWithCommandScope(scene);
     });
   }
+  beginCommandScope() {
+    this._commandBufferEncoder.beginCommandScope("beginCommandScope");
+  }
+  endCommandScope() {
+    this._commandBufferEncoder.endCommandScope("beginCommandScope");
+  }
   _wrapSceneRenderWithCommandScope(scene) {
     const originalRender = scene.render;
     scene.render = (...args) => {
-      this._commandBufferEncoder.beginCommandScope();
+      this._commandBufferEncoder.beginCommandScope("Scene.render");
       try {
         originalRender.apply(scene, args);
       } catch (renderException) {
         try {
-          this._commandBufferEncoder.endCommandScope();
+          this._commandBufferEncoder.endCommandScope("Scene.render");
         } catch (endException) {
           Logger.Error(`Failed to end the command scope while unwinding a render error: ${endException}`);
         }
         throw renderException;
       }
-      this._commandBufferEncoder.endCommandScope();
+      this._commandBufferEncoder.endCommandScope("Scene.render");
     };
   }
   setHardwareScalingLevel(level) {
@@ -174962,11 +175762,16 @@ class WebGLRenderTargetWrapper extends RenderTargetWrapper {
     }
   }
   resolveMSAATextures() {
+    if (!this._MSAAFramebuffer) {
+      return;
+    }
     const engine = this._engine;
     const currentFramebuffer = engine._currentFramebuffer;
     engine._bindUnboundFramebuffer(this._MSAAFramebuffer);
     super.resolveMSAATextures();
-    engine._bindUnboundFramebuffer(currentFramebuffer);
+    const gl = this._context;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, currentFramebuffer);
+    engine._currentFramebuffer = currentFramebuffer;
   }
   dispose(disposeOnlyFramebuffers = this._disposeOnlyFramebuffers) {
     const gl = this._context;
@@ -197801,6 +198606,8 @@ class DepthRenderer {
             if (alphaTexture) {
               effect.setTexture("diffuseSampler", alphaTexture);
               effect.setMatrix("diffuseMatrix", alphaTexture.getTextureMatrix());
+              effect.setFloat("alphaCutOff", material.alphaCutOff ?? 0.4);
+              effect.setFloat("alphaTestFactor", material._getAlphaTestFactor());
             }
           }
           BindBonesParameters(renderingMesh, effect);
@@ -197888,14 +198695,15 @@ class DepthRenderer {
     let uv1 = false;
     let uv2 = false;
     const color = false;
-    if (material.needAlphaTestingForMesh(mesh) && material.getAlphaTestTexture()) {
+    const alphaTexture = material.needAlphaTestingForMesh(mesh) ? material.getAlphaTestTexture() : null;
+    if (alphaTexture) {
       defines.push("#define ALPHATEST");
       if (mesh.isVerticesDataPresent(VertexBuffer.UVKind)) {
         attribs.push(VertexBuffer.UVKind);
         defines.push("#define UV1");
         uv1 = true;
       }
-      if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind)) {
+      if (mesh.isVerticesDataPresent(VertexBuffer.UV2Kind) && (alphaTexture.coordinatesIndex !== 0 || !uv1)) {
         attribs.push(VertexBuffer.UV2Kind);
         defines.push("#define UV2");
         uv2 = true;
@@ -197966,6 +198774,8 @@ class DepthRenderer {
         "viewProjection",
         "view",
         "diffuseMatrix",
+        "alphaCutOff",
+        "alphaTestFactor",
         "depthValues",
         "morphTargetInfluences",
         "morphTargetCount",
@@ -198380,6 +199190,16 @@ var ZeroVec = /* @__PURE__ */ Vector3.Zero();
 var Tmpv1 = /* @__PURE__ */ new Vector3;
 var Tmpv2 = /* @__PURE__ */ new Vector3;
 var TmpMatrix4 = /* @__PURE__ */ new Matrix;
+var StereoFrustumCorners = /* @__PURE__ */ [0, 1, 2, 3, 4, 5, 6, 7].map(() => new Vector3);
+var StereoFrustumDepths = /* @__PURE__ */ new Array(8);
+var FrustumEdges = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7];
+function AddPoint(points, index, point) {
+  if (index === points.length) {
+    points.push(new Vector3);
+  }
+  points[index].copyFrom(point);
+  return index + 1;
+}
 var CascadesUboSize = 4;
 
 class CascadedShadowGenerator extends ShadowGenerator {
@@ -198658,7 +199478,60 @@ class CascadedShadowGenerator extends ShadowGenerator {
     if (!camera) {
       return;
     }
+    const rig = camera.rigParent ?? camera;
+    if (rig._rigCameras.length > 1) {
+      this._computeStereoFrustumSlicesInWorldSpace(rig, cascadeIndex);
+      return;
+    }
     const prevSplitDist = this._cascades[cascadeIndex].prevBreakDistance, splitDist = this._cascades[cascadeIndex].breakDistance;
+    const corners = this._frustumCornersWorldSpace[cascadeIndex];
+    this._computeViewFrustumInWorldSpace(camera, corners, 0);
+    this._frustumCornerCounts[cascadeIndex] = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
+    for (let cornerIndex = 0;cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
+      Tmpv1.copyFrom(corners[cornerIndex + 4]).subtractInPlace(corners[cornerIndex]);
+      Tmpv2.copyFrom(Tmpv1).scaleInPlace(prevSplitDist);
+      Tmpv1.scaleInPlace(splitDist);
+      Tmpv1.addInPlace(corners[cornerIndex]);
+      corners[cornerIndex + 4].copyFrom(Tmpv1);
+      corners[cornerIndex].addInPlace(Tmpv2);
+    }
+  }
+  _computeStereoFrustumSlicesInWorldSpace(rig, cascadeIndex) {
+    const eyes = rig._rigCameras;
+    const output = rig.outputRenderTarget;
+    const multiview = !!output && output.getViewCount() > 1;
+    const far = this._viewSpaceFrustumsZ[cascadeIndex];
+    const near = far - this._frustumLengths[cascadeIndex];
+    const depthSign = this._scene.useRightHandedSystem ? -1 : 1;
+    const corners = this._frustumCornersWorldSpace[cascadeIndex];
+    const frustum = StereoFrustumCorners;
+    const depths = StereoFrustumDepths;
+    let count = 0;
+    for (let eyeIndex = 0;eyeIndex < eyes.length; ++eyeIndex) {
+      const eye = eyes[eyeIndex];
+      this._computeViewFrustumInWorldSpace(eye, frustum, 0);
+      const view = (multiview ? eyes[0] : eye).getViewMatrix().m;
+      for (let cornerIndex = 0;cornerIndex < frustum.length; ++cornerIndex) {
+        const corner = frustum[cornerIndex];
+        depths[cornerIndex] = depthSign * (corner.x * view[2] + corner.y * view[6] + corner.z * view[10] + view[14]);
+        if (depths[cornerIndex] >= near && depths[cornerIndex] <= far) {
+          count = AddPoint(corners, count, corner);
+        }
+      }
+      for (let edge = 0;edge < FrustumEdges.length; edge += 2) {
+        const a = FrustumEdges[edge], b = FrustumEdges[edge + 1];
+        for (let bound = 0;bound < 2; ++bound) {
+          const depth = bound ? far : near;
+          if ((depths[a] - depth) * (depths[b] - depth) < 0) {
+            Vector3.LerpToRef(frustum[a], frustum[b], (depth - depths[a]) / (depths[b] - depths[a]), Tmpv1);
+            count = AddPoint(corners, count, Tmpv1);
+          }
+        }
+      }
+    }
+    this._frustumCornerCounts[cascadeIndex] = count;
+  }
+  _computeViewFrustumInWorldSpace(camera, corners, firstCorner) {
     const isNDCHalfZRange = this._scene.getEngine().isNDCHalfZRange;
     camera.getViewMatrix();
     const cameraInfiniteFarPlane = camera.maxZ === 0;
@@ -198678,15 +199551,7 @@ class CascadedShadowGenerator extends ShadowGenerator {
       if (isNDCHalfZRange && Tmpv1.z === -1) {
         Tmpv1.z = 0;
       }
-      Vector3.TransformCoordinatesToRef(Tmpv1, invViewProj, this._frustumCornersWorldSpace[cascadeIndex][cornerIndex]);
-    }
-    for (let cornerIndex = 0;cornerIndex < CascadedShadowGenerator._FrustumCornersNdcSpace.length / 2; ++cornerIndex) {
-      Tmpv1.copyFrom(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex + 4]).subtractInPlace(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex]);
-      Tmpv2.copyFrom(Tmpv1).scaleInPlace(prevSplitDist);
-      Tmpv1.scaleInPlace(splitDist);
-      Tmpv1.addInPlace(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex]);
-      this._frustumCornersWorldSpace[cascadeIndex][cornerIndex + 4].copyFrom(Tmpv1);
-      this._frustumCornersWorldSpace[cascadeIndex][cornerIndex].addInPlace(Tmpv2);
+      Vector3.TransformCoordinatesToRef(Tmpv1, invViewProj, corners[firstCorner + cornerIndex]);
     }
   }
   _computeCascadeFrustum(cascadeIndex) {
@@ -198697,13 +199562,14 @@ class CascadedShadowGenerator extends ShadowGenerator {
     if (!camera) {
       return;
     }
-    for (let cornerIndex = 0;cornerIndex < this._frustumCornersWorldSpace[cascadeIndex].length; ++cornerIndex) {
+    const cornerCount = this._frustumCornerCounts[cascadeIndex];
+    for (let cornerIndex = 0;cornerIndex < cornerCount; ++cornerIndex) {
       this._frustumCenter[cascadeIndex].addInPlace(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex]);
     }
-    this._frustumCenter[cascadeIndex].scaleInPlace(1 / this._frustumCornersWorldSpace[cascadeIndex].length);
+    this._frustumCenter[cascadeIndex].scaleInPlace(1 / cornerCount);
     if (this.stabilizeCascades) {
       let sphereRadius = 0;
-      for (let cornerIndex = 0;cornerIndex < this._frustumCornersWorldSpace[cascadeIndex].length; ++cornerIndex) {
+      for (let cornerIndex = 0;cornerIndex < cornerCount; ++cornerIndex) {
         const dist = this._frustumCornersWorldSpace[cascadeIndex][cornerIndex].subtractToRef(this._frustumCenter[cascadeIndex], Tmpv1).length();
         sphereRadius = Math.max(sphereRadius, dist);
       }
@@ -198714,7 +199580,7 @@ class CascadedShadowGenerator extends ShadowGenerator {
       const lightCameraPos = this._frustumCenter[cascadeIndex];
       this._frustumCenter[cascadeIndex].addToRef(this._lightDirection, Tmpv1);
       Matrix.LookAtLHToRef(lightCameraPos, Tmpv1, UpDir, TmpMatrix4);
-      for (let cornerIndex = 0;cornerIndex < this._frustumCornersWorldSpace[cascadeIndex].length; ++cornerIndex) {
+      for (let cornerIndex = 0;cornerIndex < cornerCount; ++cornerIndex) {
         Vector3.TransformCoordinatesToRef(this._frustumCornersWorldSpace[cascadeIndex][cornerIndex], TmpMatrix4, Tmpv1);
         this._cascadeMinExtents[cascadeIndex].minimizeInPlace(Tmpv1);
         this._cascadeMaxExtents[cascadeIndex].maximizeInPlace(Tmpv1);
@@ -198798,6 +199664,7 @@ class CascadedShadowGenerator extends ShadowGenerator {
     this._frustumCenter = [];
     this._shadowCameraPos = [];
     this._frustumCornersWorldSpace = [];
+    this._frustumCornerCounts = [];
     for (let cascadeIndex = 0;cascadeIndex < this._numCascades; ++cascadeIndex) {
       this._cascades[cascadeIndex] = {
         prevBreakDistance: 0,
@@ -198811,6 +199678,7 @@ class CascadedShadowGenerator extends ShadowGenerator {
       this._frustumCenter[cascadeIndex] = new Vector3;
       this._shadowCameraPos[cascadeIndex] = new Vector3;
       this._frustumCornersWorldSpace[cascadeIndex] = new Array(CascadedShadowGenerator._FrustumCornersNdcSpace.length);
+      this._frustumCornerCounts[cascadeIndex] = CascadedShadowGenerator._FrustumCornersNdcSpace.length;
       for (let i = 0;i < CascadedShadowGenerator._FrustumCornersNdcSpace.length; ++i) {
         this._frustumCornersWorldSpace[cascadeIndex][i] = new Vector3;
       }
@@ -205150,6 +206018,7 @@ class BackgroundMaterialDefines extends ImageProcessingDefinesMixin(BackgroundMa
     this.INSTANCES = false;
     this.SHADOWFLOAT = false;
     this.LOGARITHMICDEPTH = false;
+    this.MULTIVIEW = false;
     this.NONUNIFORMSCALING = false;
     this.ALPHATEST = false;
     this.rebuild();
@@ -207282,7 +208151,7 @@ async function loadDataAsync(fileInfo, scene, onProgress, pluginExtension, name,
     const pluginFactory = registeredPlugin.plugin;
     try {
       const createdPlugin = pluginFactory.createPlugin(pluginOptions ?? {});
-      plugin = createdPlugin instanceof Promise ? await createdPlugin : createdPlugin;
+      plugin = typeof createdPlugin?.then === "function" ? await createdPlugin : createdPlugin;
     } catch (error) {
       throw createLoadError(fileInfo, "Error instantiating plugin.", error);
     }
@@ -209052,6 +209921,13 @@ class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     if (!controllerData) {
       return;
     }
+    if (controllerData.detached) {
+      if (!this._xrSessionManager.inXRSession) {
+        this._disposeDetachedController(xrControllerUniqueId, controllerData);
+      }
+      return;
+    }
+    controllerData.detached = true;
     if (controllerData.selectionComponent) {
       if (controllerData.onButtonChangedObserver) {
         controllerData.selectionComponent.onButtonStateChangedObservable.remove(controllerData.onButtonChangedObserver);
@@ -209080,23 +209956,36 @@ class WebXRControllerPointerSelection extends WebXRAbstractFeature {
         controllerData.finalPointerUpTriggered = true;
       });
     }
-    this._xrSessionManager.scene.onBeforeRenderObservable.addOnce(() => {
-      try {
-        controllerData.selectionMesh.dispose();
-        controllerData.laserPointer.dispose();
-        delete this._controllers[xrControllerUniqueId];
-        if (this._attachedController === xrControllerUniqueId) {
-          const keys = Object.keys(this._controllers);
-          if (keys.length) {
-            this._attachedController = keys[0];
-          } else {
-            this._attachedController = "";
-          }
+    if (this._xrSessionManager.inXRSession) {
+      controllerData.teardownObserver = this._xrSessionManager.scene.onBeforeRenderObservable.addOnce(() => {
+        this._disposeDetachedController(xrControllerUniqueId, controllerData);
+      });
+    } else {
+      this._disposeDetachedController(xrControllerUniqueId, controllerData);
+    }
+  }
+  _disposeDetachedController(xrControllerUniqueId, controllerData) {
+    if (controllerData.teardownObserver) {
+      this._xrSessionManager.scene.onBeforeRenderObservable.remove(controllerData.teardownObserver);
+      controllerData.teardownObserver = null;
+    }
+    if (this._controllers[xrControllerUniqueId] === controllerData) {
+      delete this._controllers[xrControllerUniqueId];
+      if (this._attachedController === xrControllerUniqueId) {
+        const keys = Object.keys(this._controllers);
+        if (keys.length) {
+          this._attachedController = keys[0];
+        } else {
+          this._attachedController = "";
         }
-      } catch (e) {
-        Logger.Warn("controller already detached.");
       }
-    });
+    }
+    try {
+      controllerData.selectionMesh.dispose();
+      controllerData.laserPointer.dispose();
+    } catch (e) {
+      Logger.Warn("controller already detached.");
+    }
   }
   _generateNewMeshPair(meshParent) {
     const sceneToRenderTo = this._options.useUtilityLayer ? this._options.customUtilityLayerScene || UtilityLayerRenderer.DefaultUtilityLayer.utilityLayerScene : this._scene;
@@ -209112,6 +210001,7 @@ class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     laserPointerMaterial.emissiveColor = this.laserPointerDefaultColor;
     laserPointerMaterial.alpha = 0.7;
     laserPointer.material = laserPointerMaterial;
+    this._disposeMaterialWithMesh(laserPointerMaterial, laserPointer);
     laserPointer.rotation.x = Math.PI / 2;
     this._updatePointerDistance(laserPointer, 1);
     laserPointer.isPickable = false;
@@ -209129,6 +210019,7 @@ class WebXRControllerPointerSelection extends WebXRAbstractFeature {
     targetMat.emissiveColor = this.selectionMeshDefaultColor;
     targetMat.backFaceCulling = false;
     selectionMesh.material = targetMat;
+    this._disposeMaterialWithMesh(targetMat, selectionMesh);
     if (this._options.renderingGroupId !== undefined) {
       laserPointer.renderingGroupId = this._options.renderingGroupId;
       selectionMesh.renderingGroupId = this._options.renderingGroupId;
@@ -209137,6 +210028,14 @@ class WebXRControllerPointerSelection extends WebXRAbstractFeature {
       laserPointer,
       selectionMesh
     };
+  }
+  _disposeMaterialWithMesh(material, mesh) {
+    const meshDisposedObserver = mesh.onDisposeObservable.addOnce(() => {
+      material.dispose();
+    });
+    material.onDisposeObservable.addOnce(() => {
+      mesh.onDisposeObservable.remove(meshDisposedObserver);
+    });
   }
   _pickingMoved(oldPick, newPick) {
     if (!oldPick.hit || !newPick.hit) {
@@ -223304,6 +224203,7 @@ var ClusteredLightContainer = (() => {
       this._lights = [];
       this._camera = null;
       this._sortedLights = [];
+      this._activeLights = [];
       this._lightDataRenderId = -1;
       this._tileMaskBatches = -1;
       this._horizontalTiles = 64;
@@ -223444,12 +224344,18 @@ var ClusteredLightContainer = (() => {
       }
       this._lightDataRenderId = renderId;
       const view = camera.getViewMatrix();
+      const activeLights = this._activeLights;
+      activeLights.length = 0;
       for (const light of this._sortedLights) {
+        if (!light.isEnabled()) {
+          continue;
+        }
         const position = light.computeTransformedInformation() ? light.transformedPosition : light.position;
         const viewPosition = Vector3.TransformCoordinatesToRef(position, view, TmpVectors.Vector3[0]);
         light._currentViewDepth = this._scene.useRightHandedSystem ? -viewPosition.z : viewPosition.z;
+        activeLights.push(light);
       }
-      this._sortedLights.sort((a, b) => a._currentViewDepth - b._currentViewDepth);
+      activeLights.sort((a, b) => a._currentViewDepth - b._currentViewDepth);
       const logFarNear = Math.log(camera.maxZ / camera.minZ);
       this._sliceScale = this._depthSlices / logFarNear;
       this._sliceBias = -(this._depthSlices * Math.log(camera.minZ)) / logFarNear;
@@ -223457,8 +224363,8 @@ var ClusteredLightContainer = (() => {
       let minSlice = -1;
       const buf = this._lightDataBuffer;
       const offset = this._scene.floatingOriginOffset;
-      for (let i = 0;i < this._sortedLights.length; i += 1) {
-        const light = this._sortedLights[i];
+      for (let i = 0;i < activeLights.length; i += 1) {
+        const light = activeLights[i];
         const off = i * 20;
         const computed = light.computeTransformedInformation();
         const scaledIntensity = light.getScaledIntensity();
@@ -223509,6 +224415,10 @@ var ClusteredLightContainer = (() => {
           }
           this._sliceRanges[j * 2 + 1] = i;
         }
+      }
+      buf.fill(0, activeLights.length * 20, this._sortedLights.length * 20);
+      for (let i = activeLights.length;i < this._sortedLights.length; i += 1) {
+        buf[i * 20 + 16] = -1;
       }
       const engine = this.getEngine();
       if (engine.isWebGPU) {
@@ -292291,7 +293201,7 @@ class PrePassRendererSceneComponent {
   _beforeClearStage() {
     if (this.scene.prePassRenderer) {
       this.scene.prePassRenderer._setRenderTarget(null);
-      this.scene.prePassRenderer._clear();
+      this.scene.prePassRenderer.update();
     }
   }
   _beforeRenderingMeshStage(mesh, subMesh, batch, effect) {
@@ -292363,6 +293273,10 @@ function RegisterPrePassRendererSceneComponent(prePassRendererClass) {
 
 // ../../node_modules/@babylonjs/core/Rendering/prePassRenderer.pure.js
 init_geometryBufferRendererSceneComponent_pure();
+function GetCameraOutput(camera) {
+  const output = camera?.outputRenderTarget;
+  return !camera?._multiviewTexture && output?.getViewCount() === 1 && output.renderTarget ? output : null;
+}
 
 class PrePassRenderer {
   get generateNormalsInWorldSpace() {
@@ -292430,6 +293344,8 @@ class PrePassRenderer {
   constructor(scene) {
     this.excludedSkinnedMesh = [];
     this.excludedMaterials = [];
+    this._lastCameraFrame = -1;
+    this._lastCameraOutputId = -1;
     this.mrtCount = 0;
     this._mrtTypes = [];
     this._mrtFormats = [];
@@ -292607,16 +293523,22 @@ class PrePassRenderer {
         this._geometryBuffer.renderList = this._geometryBufferRenderList;
       }
     }
-    this._setupOutputForThisPass(this._currentTarget, camera);
-  }
-  _prepareFrame(prePassRenderTarget, faceIndex, layer) {
-    if (prePassRenderTarget.renderTargetTexture) {
-      prePassRenderTarget.renderTargetTexture._prepareFrame(this._scene, faceIndex, layer, prePassRenderTarget.renderTargetTexture.useCameraPostProcesses);
-    } else if (this._postProcessesSourceForThisPass.length) {
-      this._scene.postProcessManager._prepareFrame();
-    } else {
-      this._engine.restoreDefaultFramebuffer();
+    this._bindFrameBuffer();
+    if (camera) {
+      const output = GetCameraOutput(camera);
+      const frame = this._scene.getFrameId();
+      const outputId = output?.uniqueId ?? -1;
+      const shared = !camera.isRigCamera && !camera._multiviewTexture && frame === this._lastCameraFrame && outputId === this._lastCameraOutputId;
+      this._clearAuxiliaryAttachments();
+      if (!shared) {
+        this._scene._clear(output?.clearColor);
+      } else if (this._scene.autoClearDepthAndStencil) {
+        this._engine.clear(null, false, true, true);
+      }
+      this._lastCameraFrame = camera.isRigCamera || camera._multiviewTexture ? -1 : frame;
+      this._lastCameraOutputId = outputId;
     }
+    this._setupOutputForThisPass(this._currentTarget, camera);
   }
   setCustomOutput(rt) {
     const firstPP = this._postProcessesSourceForThisPass[0];
@@ -292626,9 +293548,11 @@ class PrePassRenderer {
     firstPP.inputTexture = rt.renderTarget;
     return true;
   }
-  _renderPostProcesses(prePassRenderTarget, faceIndex) {
+  _renderPostProcesses(prePassRenderTarget, faceIndex, layer) {
     const firstPP = this._postProcessesSourceForThisPass[0];
-    const outputTexture = firstPP ? firstPP.inputTexture : prePassRenderTarget.renderTargetTexture ? prePassRenderTarget.renderTargetTexture.renderTarget : null;
+    const camera = this._scene.activeCamera;
+    const cameraOutput = GetCameraOutput(camera);
+    const rtt = prePassRenderTarget.renderTargetTexture;
     let postProcessChain = this._currentTarget._beforeCompositionPostProcesses;
     if (this._needsCompositionForThisPass) {
       postProcessChain = this._postProcessChainForThisPass;
@@ -292638,15 +293562,28 @@ class PrePassRenderer {
       }
       postProcessChain.push(this._currentTarget.imageProcessingPostProcess);
     }
+    if (rtt) {
+      rtt._prepareFrame(this._scene, faceIndex, layer, rtt.useCameraPostProcesses);
+    } else if (firstPP) {
+      this._scene.postProcessManager._prepareFrame();
+    } else if (!postProcessChain.length) {
+      if (cameraOutput) {
+        cameraOutput._bindFrameBuffer();
+      } else {
+        this._engine.restoreDefaultFramebuffer();
+      }
+    }
     if (postProcessChain.length) {
+      const destination = rtt ?? cameraOutput;
+      const outputTexture = firstPP ? firstPP.inputTexture : destination?.renderTarget ?? null;
+      const output = outputTexture && destination?.renderTarget === outputTexture ? destination : null;
       this._scene.postProcessManager._prepareFrame(this._currentTarget.renderTarget?.texture, postProcessChain);
-      this._scene.postProcessManager.directRender(postProcessChain, outputTexture, false, faceIndex);
+      this._scene.postProcessManager._directRender(postProcessChain, outputTexture, output, !rtt && !firstPP && !!cameraOutput, output || outputTexture?.isCube ? faceIndex : undefined, layer);
     }
   }
   _afterDraw(faceIndex, layer) {
     if (this._enabled && this._currentTarget.enabled) {
-      this._prepareFrame(this._currentTarget, faceIndex, layer);
-      this._renderPostProcesses(this._currentTarget, faceIndex);
+      this._renderPostProcesses(this._currentTarget, faceIndex, layer);
     }
   }
   _clear() {
@@ -292655,14 +293592,17 @@ class PrePassRenderer {
     }
     if (this._enabled && this._currentTarget.enabled) {
       this._bindFrameBuffer();
-      this._engine.bindAttachments(this._clearAttachments);
-      this._engine.clear(this._clearColor, true, false, false);
-      if (this._useSpecificClearForDepthTexture) {
-        this._engine.bindAttachments(this._clearDepthAttachments);
-        this._engine.clear(this._clearDepthColor, true, false, false);
-      }
-      this._engine.bindAttachments(this._defaultAttachments);
+      this._clearAuxiliaryAttachments();
     }
+  }
+  _clearAuxiliaryAttachments() {
+    this._engine.bindAttachments(this._clearAttachments);
+    this._engine.clear(this._clearColor, true, false, false);
+    if (this._useSpecificClearForDepthTexture) {
+      this._engine.bindAttachments(this._clearDepthAttachments);
+      this._engine.clear(this._clearDepthColor, true, false, false);
+    }
+    this._engine.bindAttachments(this._defaultAttachments);
   }
   _bindFrameBuffer() {
     if (this._enabled && this._currentTarget.enabled) {
@@ -292783,7 +293723,6 @@ class PrePassRenderer {
     } else if (firstCameraPP) {
       firstPP = firstCameraPP;
     }
-    this._bindFrameBuffer();
     this._linkInternalTexture(prePassRenderTarget, firstPP);
   }
   _linkInternalTexture(prePassRenderTarget, postProcess) {
@@ -293024,6 +293963,17 @@ PrePassRenderer.TextureFormats = [
 init_geometryBufferRenderer_pure();
 init_typeStore();
 init_geometryBufferRendererSceneComponent_pure();
+
+class SSAO2PassPostProcess extends PostProcess {
+  constructor(name, options, _prepareEffect) {
+    super(name, ThinSSAO2PostProcess.FragmentUrl, options);
+    this._prepareEffect = _prepareEffect;
+  }
+  apply() {
+    this._prepareEffect();
+    return super.apply();
+  }
+}
 var SSAO2RenderingPipeline = (() => {
   var _a;
   let _classSuper = PostProcessRenderPipeline;
@@ -293209,15 +294159,6 @@ var SSAO2RenderingPipeline = (() => {
       }
       this._syncNormalsInWorldSpace();
       this._originalColorPostProcess = new PassPostProcess("SSAOOriginalSceneColor", 1, null, Texture.BILINEAR_SAMPLINGMODE, scene.getEngine(), undefined, this._textureType);
-      this._originalColorPostProcess.onBeforeRenderObservable.add(() => {
-        this._syncNormalsInWorldSpace();
-        const camera = this._scene.activeCamera;
-        this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
-        if (camera && this._currentCameraMode !== camera.mode) {
-          this._currentCameraMode = camera.mode;
-          this._thinSSAORenderingPipeline._ssaoPostProcess.updateEffect();
-        }
-      });
       this._originalColorPostProcess.samples = this.textureSamples;
       this._createSSAOPostProcess(1, textureType);
       this._createBlurPostProcess(ssaoRatio, blurRatio, this._textureType);
@@ -293261,6 +294202,15 @@ var SSAO2RenderingPipeline = (() => {
       this._scene.postProcessRenderPipelineManager.removePipeline(this._name);
       this._thinSSAORenderingPipeline.dispose();
       super.dispose();
+    }
+    _prepareSSAOEffect() {
+      this._syncNormalsInWorldSpace();
+      const camera = this._scene.activeCamera;
+      this._thinSSAORenderingPipeline._ssaoPostProcess.camera = camera;
+      if (camera && this._currentCameraMode !== camera.mode) {
+        this._currentCameraMode = camera.mode;
+        this._thinSSAORenderingPipeline._ssaoPostProcess.updateEffect();
+      }
     }
     _syncNormalsInWorldSpace() {
       const renderer = this._forceGeometryBuffer ? this._geometryBufferRenderer : this._prePassRenderer;
@@ -293314,13 +294264,13 @@ var SSAO2RenderingPipeline = (() => {
       return textureSize;
     }
     _createSSAOPostProcess(ratio, textureType) {
-      this._ssaoPostProcess = new PostProcess("ssao", ThinSSAO2PostProcess.FragmentUrl, {
+      this._ssaoPostProcess = new SSAO2PassPostProcess("ssao", {
         size: ratio,
         samplingMode: 2,
         engine: this._scene.getEngine(),
         textureType,
         effectWrapper: this._thinSSAORenderingPipeline._ssaoPostProcess
-      });
+      }, () => this._prepareSSAOEffect());
       this._ssaoPostProcess.autoClear = false;
       this._ssaoPostProcess.onApply = (effect) => {
         if (this._geometryBufferRenderer) {
@@ -304192,8 +305142,8 @@ class WebXRLayerRenderTargetTexture extends RenderTargetTexture {
     super(...arguments);
     this.layerIndex = 0;
   }
-  _bindFrameBuffer(faceIndex = 0, layer = this.layerIndex) {
-    super._bindFrameBuffer(faceIndex, layer);
+  _bindFrameBuffer(faceIndex = 0, layer = this.layerIndex, forceFullscreenViewport = this.ignoreCameraViewport) {
+    super._bindFrameBuffer(faceIndex, layer, forceFullscreenViewport);
   }
 }
 
@@ -304227,10 +305177,10 @@ class WebXRWebGPURenderTargetTextureProvider extends WebXRLayerRenderTargetTextu
     return this._engine;
   }
   _wrapColorTexture(texture) {
-    return this._webgpuEngine.wrapWebGPUTexture(texture);
+    return this._webgpuEngine.wrapWebGPUTexture(texture, false);
   }
   _wrapDepthTexture(texture, depthStencilFormat) {
-    const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture);
+    const internalTexture = this._webgpuEngine.wrapWebGPUTexture(texture, false);
     internalTexture.format = GetBabylonDepthFormat(depthStencilFormat);
     return internalTexture;
   }
@@ -304252,7 +305202,7 @@ class WebXRWebGPURenderTargetTextureProvider extends WebXRLayerRenderTargetTextu
   }
   _attachPerEyeClearObserver(renderTargetTexture) {
     let lastColorClearedFrameId = -1;
-    renderTargetTexture.onClearObservable.add((engine) => {
+    renderTargetTexture.onClearObservable.add((engine, state) => {
       if (renderTargetTexture.skipInitialClear) {
         return;
       }
@@ -304263,7 +305213,11 @@ class WebXRWebGPURenderTargetTextureProvider extends WebXRLayerRenderTargetTextu
       }
       const clearColor = engine.frameId !== lastColorClearedFrameId;
       const color = isImmersiveAR && scene && !scene.autoClear ? this._transparentClearColor : renderTargetTexture.clearColor ?? scene?.clearColor ?? null;
-      engine.clear(color, clearColor, true, true);
+      const renderingScene = state.target ?? scene;
+      const clearDepthStencil = renderingScene?.autoClearDepthAndStencil ?? true;
+      if (clearColor || clearDepthStencil) {
+        engine.clear(color, clearColor, clearDepthStencil, clearDepthStencil);
+      }
       if (clearColor) {
         lastColorClearedFrameId = engine.frameId;
       }
@@ -304695,6 +305649,7 @@ class WebXRLayers extends WebXRAbstractFeature {
     this._validateLayerCount(this._existingLayers.length + 1);
     const binding = this._xrGPUBinding;
     const init = CreateDefaultXRGPUProjectionLayerInit(binding.getPreferredColorFormat());
+    init.scaleFactor = this._options.projectionLayerInit?.scaleFactor ?? init.scaleFactor;
     const projLayer = binding.createProjectionLayer(init);
     const layer = new WebXRWebGPUProjectionLayerWrapper(projLayer, false, binding, init.depthStencilFormat);
     this.addXRSessionLayer(layer);
@@ -316108,6 +317063,7 @@ class TransmissionHelper {
     this._opaqueRenderTarget.renderSprites = true;
     this._opaqueRenderTarget.renderParticles = true;
     this._opaqueRenderTarget.disableImageProcessing = true;
+    this._opaqueRenderTarget._renderEyeLayersInMultiview = true;
     let saveSceneEnvIntensity;
     this._opaqueRenderTarget.onBeforeBindObservable.add((opaqueRenderTarget) => {
       objectRenderer.renderTransparentMeshes = !this._scene._useOrderIndependentTransparency;
