@@ -115,7 +115,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   const tree1 = assetsManager.addMeshTask(
     "tree1 task",
     "",
-    "https://hcsb05.github.io/B01740788_BranderHeather/projects/Player04/public/assets/nature/glTF/",
+    "https://hcab05.github.io/B01740788_BranderHeather/projects/Player04/public/assets/nature/glTF/",
     "CommonTree_1.gltf"
   );
   tree1.onSuccess = function (task) {
@@ -138,7 +138,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   const tree2 = assetsManager.addMeshTask(
     "tree2 task",
     "",
-    "https://hcsb05.github.io/B01740788_BranderHeather/projects/Player04/public/assets/nature/glTF/",
+    "https://hcab05.github.io/B01740788_BranderHeather/projects/Player04/public/assets/nature/glTF/",
     "CommonTree_2.gltf"
   );
   tree2.onSuccess = function (task) {
@@ -158,7 +158,7 @@ function addAssets(scene: Scene, sceneData: SceneData) {
   const tree3 = assetsManager.addMeshTask(
     "tree3 task",
     "",
-    "https://hcsb05.github.io/B01740788_BranderHeather/projects/Player04/public/assets/nature/glTF/",
+    "https://hcab05.github.io/B01740788_BranderHeather/projects/Player04/public/assets/nature/glTF/",
     "CommonTree_3.gltf"
   );
   tree3.onSuccess = function (task) {
